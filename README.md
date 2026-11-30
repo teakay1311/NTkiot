@@ -57,4 +57,4 @@ Các file build trong `dist/` không được commit vào source repository. B�
 
 Copyright (c) 2026 Nguyễn Thành Kiên
 
-This project is licensed under the MIT License. See [LICENSE](LICENSE).
+This project is licensed under the Apache License, Version 2.0 (Apache-2.0). See [LICENSE](LICENSE).
