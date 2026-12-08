@@ -25,7 +25,7 @@ contextBridge.exposeInMainWorld('ntkiot', Object.freeze({
     }),
     printers: Object.freeze({
         list: () => ipcRenderer.invoke('ntkiot:printers-list'),
-        print: options => ipcRenderer.send('ntkiot:print', options)
+        print: options => invoke('ntkiot:print', options)
     }),
     log: entry => ipcRenderer.send('ntkiot:renderer-log', entry),
     onBeforeQuit: callback => { if (typeof callback === 'function') ipcRenderer.on('ntkiot:before-quit', callback); }

@@ -101,15 +101,34 @@ async function ensureLoaded() {
                 do { code = `NV${String(index++).padStart(4, '0')}`; } while (data.users.some(u => u.code === code));
                 user.code = code; changed = true;
             }
-            for (const product of data.products) if (product.code?.length === 13 && !validEAN13(product.code)) {
-                const stem = '890' + Array.from({ length: 9 }, () => Math.floor(Math.random() * 10)).join('');
-                product.code = stem + ((10 - [...stem].reduce((sum, digit, i) => sum + Number(digit) * (i % 2 ? 3 : 1), 0) % 10) % 10);
-                changed = true;
-            }
             if (changed && source !== 'default') {
                 try { await authority.write(JSON.stringify(data), { keepBak: !recovered }); }
                 catch (_) { data = beforeMaintenance; blocked = true; errors.push('Không thể lưu chuẩn hóa dữ liệu khởi động'); }
             }
+        }
+        // Legacy draft migration remains main-owned; no full database is exposed before login.
+        if (!blocked && mainWindow?.webContents?.executeJavaScript) {
+            try {
+                const draftText = await mainWindow.webContents.executeJavaScript("localStorage.getItem('orderDrafts')");
+                if (draftText) {
+                    const stamp = new Date(Date.now() + (data.settings.timeOverrideEnabled === true ? Number(data.settings.timeOffset) || 0 : 0)).toISOString();
+                    const migration = model.mergeLegacyInvoiceDrafts(data, JSON.parse(draftText), stamp);
+                    if (migration.changed) {
+                        const next = model.normalize(migration.data);
+                        await authority.write(JSON.stringify(next), { keepBak: !recovered });
+                        data = next;
+                    }
+                    if (migration.clear) {
+                        const digest = crypto.createHash('sha256').update(draftText).digest('hex');
+                        await mainWindow.webContents.executeJavaScript(`(async () => {
+                            const value = localStorage.getItem('orderDrafts'); if (value === null) return;
+                            const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+                            const hash = Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('');
+                            if (hash === '${digest}' && localStorage.getItem('orderDrafts') === value) localStorage.removeItem('orderDrafts');
+                        })()`);
+                    }
+                }
+            } catch (_) { logMainEvent('legacy-draft-migration-pending'); }
         }
         authority.adopt(data, { blocked });
         authority.loadInfo = { source, saveBlocked: blocked, errors };
@@ -511,21 +530,76 @@ function assertBackupExportReady() {
     if (authority.blocked && authority.loadInfo.source === 'default') throw new Error('INVALID_DATA');
 }
 
+let printInProgress = false;
+async function printDocument(options) {
+    await ensureLoaded();
+    const actor = authority.requireRole(['admin','manager','staff']), epoch = authority.epoch;
+    if (!options || !['receipt','label'].includes(options.kind) || typeof options.html !== 'string' || !options.html.trim() || Buffer.byteLength(options.html) > 10 * 1024 * 1024) throw new Error('INVALID_DATA');
+    const paper = options.paper;
+    if (paper !== 'a4' && (!paper || typeof paper !== 'object' || !Number.isFinite(paper.widthMm) || paper.widthMm < 10 || paper.widthMm > 297 ||
+        paper.heightMm !== undefined && (!Number.isFinite(paper.heightMm) || paper.heightMm < 1 || paper.heightMm > 5000))) throw new Error('INVALID_DATA');
+    if (printInProgress) throw new Error('BUSY');
+    printInProgress = true;
+    let window;
+    try {
+        window = new BrowserWindow({ show: false, webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true, javascript: true,
+            partition: 'print-' + crypto.randomUUID() } });
+        window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+        window.webContents.on('will-navigate', event => event.preventDefault());
+        window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+        window.webContents.session.webRequest.onBeforeRequest({ urls: ['http://*/*','https://*/*','file://*/*'] }, (_details, callback) => callback({ cancel: true }));
+        const policy = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; object-src 'none'; base-uri 'none';">`;
+        const html = /<head[^>]*>/i.test(options.html) ? options.html.replace(/<head[^>]*>/i, head => head + policy) : '<!doctype html><head>' + policy + '</head><body>' + options.html + '</body>';
+        await window.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html));
+        checkReadSession(epoch, actor.id);
+        const metrics = await window.webContents.executeJavaScript('Math.max(document.body.scrollHeight, document.documentElement.scrollHeight)');
+        checkReadSession(epoch, actor.id);
+        const pageSize = paper === 'a4' ? 'A4' : { width: Math.ceil(paper.widthMm * 1000),
+            height: Math.max(353, Math.ceil((paper.heightMm || Number(metrics) * 25.4 / 96 + 10) * 1000)) };
+        const result = await new Promise(resolve => {
+            const timer = setTimeout(() => resolve({ ok: false, code: 'PRINT_TIMEOUT' }), 30000);
+            window.webContents.print({ silent: options.silent === true, printBackground: true, margins: { marginType: 'none' }, pageSize,
+                deviceName: typeof options.printer === 'string' ? options.printer.slice(0,256) : '' }, (success, reason) => {
+                clearTimeout(timer); resolve(success ? { ok: true } : { ok: false, canceled: /cancel/i.test(reason || ''), code: 'PRINT_FAILED' });
+            });
+        });
+        return result;
+    } finally {
+        if (window && !window.isDestroyed()) window.destroy();
+        printInProgress = false;
+    }
+}
+
+function sessionPayload(result = { ok: true, ...authority.session() }) {
+    const session = authority.session();
+    const stale = result.sessionEpoch !== undefined && result.sessionEpoch !== session.sessionEpoch;
+    return { ...result, ...(stale ? { ok: false, code: 'STALE_STATE' } : {}), ...session,
+        data: result.ok && !stale && session.actor ? authority.publicData() : null,
+        bootstrap: model.bootstrapSettings(authority.data?.settings), ...authority.loadInfo };
+}
+
+function checkReadSession(epoch, actorId) {
+    if (authority.epoch !== epoch || !model.sameId(authority.actor()?.id, actorId)) throw new Error('STALE_STATE');
+}
+
 function installIpc() {
     registerAsync('ntkiot:data-load-primary', async () => {
         await authority.queue;
         await ensureLoaded();
-        return { ok: true, data: authority.publicData(), ...authority.loadInfo, ...authority.session() };
+        authority.autoLogin();
+        return sessionPayload();
     });
     registerAsync('ntkiot:data-load-bak', async () => {
         await ensureLoaded();
+        const actor = authority.requireRole(['admin', 'manager']), epoch = authority.epoch;
         const record = await readRecord(dataPaths().backup, 'backup');
+        checkReadSession(epoch, actor.id);
         if (record.text) record.text = JSON.stringify(projection(model.normalize(parseDataText(record.text))));
         return { ok: true, backup: record };
     });
-    registerAsync('ntkiot:auth-login', async payload => { await ensureLoaded(); return authority.login(payload); });
-    registerAsync('ntkiot:auth-logout', async () => { await ensureLoaded(); return authority.logout(); });
-    registerAsync('ntkiot:auth-current', async () => { await ensureLoaded(); return authority.autoLogin(); });
+    registerAsync('ntkiot:auth-login', async payload => { await ensureLoaded(); return sessionPayload(await authority.login(payload)); });
+    registerAsync('ntkiot:auth-logout', async () => { await ensureLoaded(); return sessionPayload(await authority.logout()); });
+    registerAsync('ntkiot:auth-current', async () => { await ensureLoaded(); return sessionPayload(authority.autoLogin()); });
     registerAsync('ntkiot:data-save', async payload => { await ensureLoaded(); return authority.save(payload); });
     registerAsync('ntkiot:data-commit-status', async payload => {
         const status = authority.commitStatus(payload?.requestId);
@@ -540,7 +614,7 @@ function installIpc() {
             const intervals = { hourly: 3600000, every2h: 7200000, every6h: 21600000, daily: 86400000 };
             const appNow = Date.now() + (authority.data.settings.timeOverrideEnabled === true ? Number(authority.data.settings.timeOffset) || 0 : 0);
             const elapsed = appNow - new Date(authority.data.settings.lastBackupAt || 0).getTime();
-            if (authority.data.settings.autoBackup === false || Number.isFinite(elapsed) && elapsed < (intervals[authority.data.settings.backupInterval] || intervals.daily)) throw new Error('FORBIDDEN');
+            if (authority.data.settings.autoBackup === false || Number.isFinite(elapsed) && elapsed < (intervals[authority.data.settings.backupInterval] || intervals.daily)) return { ok: true, skipped: true, metadataCommitted: true, ...authority.session() };
         } else authority.requireRole(['admin', 'manager']);
         const { backupDir } = dataPaths();
         const limit = Math.min(1000, Math.max(3, Number(authority.data.settings.backupLimit) || 60));
@@ -555,13 +629,24 @@ function installIpc() {
         const receiptId = crypto.randomUUID();
         authority.backupReceipts.clear();
         const metadataStamp = new Date(Date.now() + (authority.data.settings.timeOverrideEnabled === true ? Number(authority.data.settings.timeOffset) || 0 : 0)).toISOString();
+        if (automatic) {
+            const next = { ...authority.data, settings: { ...authority.data.settings, lastBackupAt: metadataStamp } };
+            await authority.write(JSON.stringify(next));
+            authority.data = next; authority.counter++; authority.restoreCandidate = null;
+            return { ok: true, metadataCommitted: true, stamp: metadataStamp, ...authority.session() };
+        }
         authority.backupReceipts.set(receiptId, { stamp: metadataStamp, epoch: authority.epoch, revision: authority.revision });
         return { ok: true, id: name, backupReceiptId: receiptId, stamp: metadataStamp };
     }));
-    registerAsync('ntkiot:backup-list', async () => ({ ok: true, backups: await listBackupRecords() }));
+    registerAsync('ntkiot:backup-list', async () => {
+        await ensureLoaded(); const actor = authority.requireRole(['admin', 'manager']), epoch = authority.epoch;
+        const backups = await listBackupRecords(); checkReadSession(epoch, actor.id); return { ok: true, backups };
+    });
     registerAsync('ntkiot:backup-read', async payload => {
+        await ensureLoaded(); const actor = authority.requireRole(['admin', 'manager']), epoch = authority.epoch;
         if (!isSafeBackupId(payload?.id)) throw new Error('INVALID_DATA');
         const record = await readRecord(path.join(dataPaths().backupDir, payload.id), payload.id);
+        checkReadSession(epoch, actor.id);
         return record.exists && !record.error ? { ok: true, text: JSON.stringify(projection(model.normalize(parseDataText(record.text)))) } : { ok: false, code: 'NOT_FOUND' };
     });
     registerAsync('ntkiot:backup-cleanup', async () => authority.serial(async () => {
@@ -712,12 +797,10 @@ function installIpc() {
         return authority.remember(payload.requestId, fingerprint, { ok: true, committed: true, ...authority.session() });
     }));
     ipcMain.handle('ntkiot:printers-list', async event => isTrustedSender(event) ? mainWindow.webContents.getPrintersAsync() : []);
-    ipcMain.on('ntkiot:print', (event, options = {}) => {
-        if (!isTrustedSender(event)) return;
-        mainWindow.webContents.print({ silent: options.silent === true, printBackground: true, deviceName: typeof options.printer === 'string' ? options.printer.slice(0, 256) : '' }, (success, errorType) => { if (!success) logMainEvent('print-failed', { errorType }); });
-    });
+    registerAsync('ntkiot:print', printDocument);
     ipcMain.on('ntkiot:renderer-log', (event, entry = {}) => {
-        if (!isTrustedSender(event)) return;
+        if (!isTrustedSender(event) || !entry || typeof entry !== 'object') return;
+        try { if (Buffer.byteLength(JSON.stringify(entry)) > 64 * 1024) return; } catch (_) { return; }
         const type = typeof entry.type === 'string' ? entry.type.slice(0, 128) : 'log';
         logMainEvent(`renderer:${type}`, entry.payload && typeof entry.payload === 'object' ? entry.payload : {});
     });

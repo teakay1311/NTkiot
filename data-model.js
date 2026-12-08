@@ -66,6 +66,7 @@ function cloneDefaultData() {
 
 function normalizeShortcutSettings(rawShortcuts = {}) {
     const raw = rawShortcuts && typeof rawShortcuts === 'object' && !Array.isArray(rawShortcuts) ? rawShortcuts : {};
+    for (const key of Object.keys(defaultData.settings.shortcuts)) if (Object.hasOwn(raw, key) && typeof raw[key] !== 'string') throw new Error('Phím tắt không hợp lệ');
     const shortcuts = { ...defaultData.settings.shortcuts, ...raw };
     const legacyKeys = ['refresh', 'products', 'reports', 'settings', 'pos', 'history'];
     const hasLegacyKeys = legacyKeys.some(key => Object.prototype.hasOwnProperty.call(raw, key));
@@ -167,6 +168,12 @@ function validateRestoredRecordCollection(records, label) {
     if (!Array.isArray(records) || !records.every(isStoredRecord)) {
         throw new Error(`Dữ liệu ${label} không hợp lệ`);
     }
+    if (label === 'stockHistory') for (const record of records) {
+        for (const field of ['qty','price','total','diff','oldStock','newStock']) {
+            if (Object.hasOwn(record, field) && !isFiniteStoredLineNumber(record[field])) throw new Error(`Lịch sử kho có ${field} không hợp lệ`);
+        }
+        if (Object.hasOwn(record, 'type') && typeof record.type !== 'string') throw new Error('Loại lịch sử kho không hợp lệ');
+    }
 }
 
 function validateRestoredPosDocuments(normalized) {
@@ -238,6 +245,8 @@ function validateDataShape(raw, { projected = false } = {}) {
         if (!Array.isArray(data[field])) throw new Error(`Dữ liệu ${field} không hợp lệ`);
     }
     for (const field of ['invoices', 'purchaseOrders', 'products']) if (!Array.isArray(data.drafts[field])) throw new Error('Dữ liệu nháp không hợp lệ');
+    if (data.categories.some(category => typeof category !== 'string')) throw new Error('Danh mục phải là chuỗi');
+    normalizeShortcutSettings(data.settings?.shortcuts);
     data.products.forEach(validateProduct);
     const ids = new Set();
     data.products.forEach(product => {
@@ -280,6 +289,7 @@ function normalizeDataShape(raw, { projected = false } = {}) {
         });
     }
 
+    if (raw.categories?.some(category => typeof category !== 'string')) throw new Error('Danh mục phải là chuỗi');
     const base = cloneDefaultData();
     const normalized = { ...base, ...raw };
     normalized.settings = { ...base.settings, ...(raw.settings || {}) };
@@ -513,6 +523,59 @@ function invoicesReopenedByReturnRemoval(invoices = [], before, removed) {
     return reopened;
 }
 
+function labelLayout({ paperWidth = 110, columns = 3, size = '35x22', gap = 2, individual = false } = {}) {
+    if (!['30x20','35x22','40x25','50x30','60x40','100x50'].includes(size)) throw new Error('Kích thước tem không hợp lệ');
+    const [labelWidthMM, labelHeightMM] = size.split('x').map(Number);
+    if (![60,80,110].includes(Number(paperWidth)) || ![1,2,3].includes(Number(columns)) || ![0,1,2,3].includes(Number(gap))) throw new Error('Cấu hình giấy tem không hợp lệ');
+    const paperWidthMM = individual ? labelWidthMM : Number(paperWidth), gapMM = individual ? 0 : Number(gap);
+    const columnsPerRow = individual ? 1 : Math.min(Number(columns), Math.floor((paperWidthMM + gapMM) / (labelWidthMM + gapMM)));
+    if (columnsPerRow < 1) throw new Error('Tem rộng hơn khổ giấy. Hãy chọn lại khổ giấy hoặc kích thước tem.');
+    return { paperWidthMM, labelWidthMM, labelHeightMM, columnsPerRow, gapMM, individual,
+        marginLeftMM: (paperWidthMM - columnsPerRow * labelWidthMM - (columnsPerRow - 1) * gapMM) / 2 };
+}
+
+function bootstrapSettings(settings = {}) {
+    const safe = Object.fromEntries(['name','theme','uiSize','disableLogin','autoBackup','backupInterval','timeOverrideEnabled','timeOffset','lastBackupAt']
+        .filter(key => Object.hasOwn(settings, key)).map(key => [key, settings[key]]));
+    const preferences = settings.notificationPreferences;
+    if (preferences && typeof preferences === 'object' && !Array.isArray(preferences)) {
+        safe.notificationPreferences = { version: 1 };
+        if (typeof preferences.enabled === 'boolean') safe.notificationPreferences.enabled = preferences.enabled;
+        if (Array.isArray(preferences.disabledEventIds)) safe.notificationPreferences.disabledEventIds =
+            [...new Set(preferences.disabledEventIds.filter(id => typeof id === 'string'))];
+    }
+    return safe;
+}
+
+function mergeLegacyInvoiceDrafts(data, legacyDrafts, stamp) {
+    if (!Array.isArray(legacyDrafts)) return { data, changed: false, clear: false };
+    const ids = new Set(data.drafts.invoices.map(draft => String(draft.id)));
+    let clear = true;
+    const additions = legacyDrafts.flatMap((draft, index) => {
+        if (!isStoredRecord(draft) || !Array.isArray(draft.cart) || !draft.cart.length || !draft.cart.every(hasValidStoredLineItem)) {
+            clear = false; return [];
+        }
+        const id = `DRAFT-legacy-${draft.id ?? index}`;
+        if (ids.has(id)) return [];
+        ids.add(id);
+        const createdAt = draft.savedAt || stamp;
+        return [{ id, type: 'invoices', name: String(draft.name || 'Đơn hàng'), createdAt,
+            data: { name: String(draft.name || 'Đơn hàng'), items: draft.cart.map(item => ({ ...item })), customer: draft.cust ? { ...draft.cust } : null,
+                discount: Number(draft.discount) || 0, discountType: draft.discountType || 'amount', savedAt: createdAt } }];
+    });
+    return { data: additions.length ? { ...data, drafts: { ...data.drafts, invoices: [...additions, ...data.drafts.invoices] } } : data,
+        changed: additions.length > 0, clear };
+}
+
+function resolveStaffId(record, users = []) {
+    if (record?.staffId !== undefined && record.staffId !== null) return record.staffId;
+    const name = String(record?.staff || '');
+    if (!name) return null;
+    const matches = users.filter(user => name === user.name || name === `NV0000_${user.name || 'Nhân viên'}` ||
+        (!!user.code && name.startsWith(`${user.code}_`)));
+    return matches.length === 1 ? matches[0].id : null;
+}
+
 function customerDebtChange(customer, { kind, amount, note }) {
     if (!customer || !['pay', 'add'].includes(kind) || !Number.isSafeInteger(amount) || amount <= 0 || typeof note !== 'string') return null;
     const previous = normalizeCustomerFinancialValue(customer.debt);
@@ -524,6 +587,6 @@ function customerDebtChange(customer, { kind, amount, note }) {
 }
 
 const api = { defaults: defaultData, normalize: normalizeDataShape, normalizeBackup, validateBackup, validate: validateDataShape, validateActiveIdentities,
-    sameId: sameStoredId, quoteLinkedReturn, linkedReturnPoints, invoicesReopenedByReturnRemoval, customerDebtChange, validPasswordHash };
+    sameId: sameStoredId, quoteLinkedReturn, linkedReturnPoints, invoicesReopenedByReturnRemoval, customerDebtChange, validPasswordHash, resolveStaffId, bootstrapSettings, mergeLegacyInvoiceDrafts, labelLayout };
 if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.NTKIOTDataModel = api;
 })(globalThis);

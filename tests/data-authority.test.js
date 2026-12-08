@@ -302,10 +302,10 @@ function validSale(authority, id = 'SALE') {
     return next;
 }
 
-test('registry covers exactly every one of the 58 coordinated mutation owners', () => {
+test('registry covers exactly all current coordinated mutation owners', () => {
     const source = fs.readFileSync(require.resolve('../script.js'), 'utf8');
     const owners = [...new Set([...source.matchAll(/beginDataMutation\('([^']+)'/g)].map(match => match[1]))];
-    assert.equal(owners.length, 58);
+    assert.equal(owners.length, 57); // startup barcode rewriting was retired
     assert.deepEqual(owners.sort(), Object.keys(policies).sort());
 });
 

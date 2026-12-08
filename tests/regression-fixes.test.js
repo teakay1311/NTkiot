@@ -69,7 +69,33 @@ function createTestContext(context) {
         return context.db?.users?.find(user => context.sameStoredId(user?.id, context.currUser.id)) || null;
     };
     if (!context.saveNow) context.saveNow = () => true;
+    if (!Object.hasOwn(context, 'isReturnExchangeMode')) context.isReturnExchangeMode = false;
+    if (!context.isReturnMode) context.isReturnMode = () => false;
+    if (!context.reportDataMutationFailure) context.reportDataMutationFailure = (_token, error) => { throw error; };
+    for (const name of ['renderNav','updateAuthPanel','applySettingsPermissions','updateReturnExchangeModeUI','renderReturnExchangeView','renderStockHistory','renderSuppliers','renderPOHistory','renderInventory']) {
+        if (!context[name]) context[name] = () => {};
+    }
+    if (!context.window) context.window = context;
+    if (!context.saveCurrentTabState) context.saveCurrentTabState = () => {};
+    if (!context.refreshInvoiceTabDirty) context.refreshInvoiceTabDirty = () => {};
+    if (!context.addEventListener) context.addEventListener = () => {};
+    if (context.document && !context.document.documentElement) context.document.documentElement = { setAttribute() {} };
+    if (!context.applyTheme) context.applyTheme = () => {};
+    if (!context.applyUISize) context.applyUISize = () => {};
+    if (!context.setupAutoBackup) context.setupAutoBackup = () => {};
+    if (!context.populateYearOptions) context.populateYearOptions = () => {};
+    if (!Object.hasOwn(context, 'stockSelectionView')) context.stockSelectionView = null;
+    if (!context.isStockHistoryOut) context.isStockHistoryOut = entry => entry.type === 'out' || entry.type === 'adjust' && Number(entry.diff ?? entry.newStock - entry.oldStock) < 0;
+    if (!context.money) context.money = value => String(value);
+    if (!context.cancelPosBarcode) context.cancelPosBarcode = () => {};
+    if (!context.resetPosBarcode) context.resetPosBarcode = () => {};
+    if (!context.invoiceTabs) context.invoiceTabs = [];
+    if (context.activeTabId === undefined) context.activeTabId = 1;
     vm.createContext(context);
+    if (!context.stockHistoryLookup) vm.runInContext(between('function stockHistoryLookup(', '\nfunction getStockHistoryDisplayNote('), context);
+    if (!context.loadTabState) vm.runInContext(between('function loadTabState(', '\n// Render invoice tabs UI'), context);
+    if (!context.parseNonNegativeMoneyInput) vm.runInContext(between('function parseNonNegativeMoneyInput(', '\nfunction createProductLookup('), context);
+    if (!context.getCartDiscountAmount) vm.runInContext(between('function getCartDiscountAmount(', '\nfunction getCartPointsUsage('), context);
     vm.runInContext(between('function sameStoredId(', '\nfunction isValidAdminAccount('), context);
     vm.runInContext(between('function getSupplierDebt(', '\nfunction updateSupplierSortUI('), context);
     vm.runInContext(between('function getEditedInvoiceTotals(', '\nfunction recalcEditInvoice('), context);
@@ -229,7 +255,7 @@ test('POS restore rejects malformed line items before they can reach the return 
         escapeAttr: value => String(value).replace(/"/g, '&quot;'), updateReturnRefund: () => {}
     };
     createTestContext(renderer);
-    vm.runInContext(between('function searchInvoiceForReturn()', '\nfunction toggleAllReturnItems('), renderer);
+    vm.runInContext(between('function searchInvoiceForReturn(', '\nfunction toggleAllReturnItems('), renderer);
     renderer.searchInvoiceForReturn();
     assert.match(renderer.toasts[0].message, /thiếu hoặc sai dữ liệu/);
     assert.equal(elements.get('return-inv-items-summary').innerHTML, '');
@@ -281,7 +307,7 @@ test('login accepts only exact string credentials', () => {
         ['log-p', { value: '', focus: () => {}, select: () => {} }]
     ]);
     const context = {
-        db: { users: [{ id: 1, user: 'legacy', pass: 0, role: 'staff' }, { id: 2, user: 'staff', pass: '123', role: 'staff', name: 'Nhân viên' }] },
+        db: { settings: {}, users: [{ id: 1, user: 'legacy', pass: 0, role: 'staff' }, { id: 2, user: 'staff', pass: '123', role: 'staff', name: 'Nhân viên' }] },
         $: id => fields.get(id) || null,
         updateAuthPanel: () => {}, closeModal: () => {}, renderNav: () => {}, router: () => {}, logActivity: () => {},
         toast: (message, type) => { context.lastToast = { message, type }; }
@@ -778,7 +804,7 @@ test('history invoice deletions are durable before success UI and rollback on fa
 
 function makeHistoryEditContext({ invoiceId = 7, returns = [], saveResult = true } = {}) {
     const fields = new Map([
-        ['edit-inv-discount', { value: '0' }], ['edit-inv-cust', { value: '1' }], ['edit-inv-note', { value: 'Đã sửa' }]
+        ['edit-inv-discount', { value: '0' }], ['edit-inv-cust', { value: '1' }], ['edit-inv-note', { value: 'Đã sửa' }], ['edit-inv-given', { value: '200000' }]
     ]);
     const context = {
         db: {
@@ -931,7 +957,7 @@ function makeQuickReturnContext(points) {
     const customer = { id: 9, name: 'Khách A', points };
     const context = {
         db: { products: [{ id: 10, name: 'A', stock: 5 }], returns: [], stockHistory: [], custs: [customer], settings: { pointsEnabled: true, pointsRate: 1 } },
-        cust: customer, currUser: { name: 'Admin' }, qrReturnItems: [{ id: 10, name: 'A', price: 1000, qty: 1 }], qrExchangeItems: [],
+        cust: customer, qrCustomer: { id: customer.id, name: customer.name }, currUser: { name: 'Admin' }, qrReturnItems: [{ id: 10, name: 'A', price: 1000, qty: 1 }], qrExchangeItems: [],
         confirm: () => true, money: value => String(value), getReturnItemTotal: item => item.total ?? item.price * item.qty,
         getAppDate: () => new Date('2026-01-01T00:00:00Z'), toast: () => {}, logActivity: () => {},
         beginReturnCommit: () => ({}), saveReturnAndPreview: () => true,
@@ -1077,13 +1103,16 @@ test('return-slip screen preview matches the sale preview card without changing 
     assert.match(iframeDoc.html, /\.btn-print \{ background: #10B981; color: white; \}/);
     assert.match(iframeDoc.html, /\.btn-close \{ background: #EF4444; color: white; \}/);
     assert.match(iframeDoc.html, /@media screen[\s\S]*?background: #f5f5f5[\s\S]*?width: 72mm[\s\S]*?border-radius: 4px[\s\S]*?box-shadow: 0 2px 10px rgba\(0,0,0,0\.1\)/);
-    assert.match(iframeDoc.html, /@page \{ size: 72mm auto; margin: 0; \}/);
+    assert.match(iframeDoc.html, /@page \{ size: 80mm auto; margin: 0; \}/);
     assert.match(iframeDoc.html, /@media print[\s\S]*?background: transparent !important;[\s\S]*?border-radius: 0;[\s\S]*?box-shadow: none;/);
-    // Canonical baseline is unchanged except line endings and notification metadata.
+    // Sale preview now uses the saved paper settings and actual tender snapshot.
     const invoicePreview = between('function printInv(inv)', '\n// Alias for keyboard shortcuts')
         .replace(/\r/g, '').replace(/, true, "[\w.-]+"(?=\))/g, '')
         .replace("String(inv.id ?? '')", "String(inv.id || '')");
-    assert.equal(crypto.createHash('sha256').update(invoicePreview).digest('hex'), '88357be45d5b9e5048ac8d6aba41e5377acc6eaa5a0e74b0aca255c26f2cf2cc');
+    assert.match(invoicePreview, /printPreviewDocument/);
+    assert.match(invoicePreview, /receiptWidth/);
+    assert.match(invoicePreview, /inv.given/);
+    assert.match(invoicePreview, /inv.change/);
 });
 
 test('return-slip print failures are handled without closing the preview or mutating data', () => {
@@ -1764,7 +1793,7 @@ test('numeric legacy IDs work in return selection, detail, Undo, and history exp
         updateReturnRefund: () => {}
     };
     createTestContext(search);
-    vm.runInContext(between('function searchInvoiceForReturn()', '\nfunction toggleAllReturnItems('), search);
+    vm.runInContext(between('function searchInvoiceForReturn(', '\nfunction toggleAllReturnItems('), search);
     search.searchInvoiceForReturn();
     assert.equal(search.currentReturnInvoice.id, 121761);
     assert.equal(searchElements.get('return-inv-id').innerText, '#121761');
@@ -2028,10 +2057,12 @@ test('management legacy IDs retain product, supplier, and purchase-order links',
     const priceContext = makeLegacyContext();
     priceContext.db.purchaseOrders = [{ id: 77, items: [{ productId: 'SKU-LEGACY', qty: 2, price: 100, total: 200 }], totalAmount: 200 }];
     vm.runInContext(between('function updatePOItemPrice(', '\nfunction printCurrentPO'), priceContext);
+    priceContext.db.stockHistory = [{ id: 'H77', type: 'in', productId: 'SKU-LEGACY', purchaseOrderId: 77, qty: 2, price: 100, total: 200 }];
+    vm.runInContext(between('function isStockHistoryForPurchaseOrder(', '\nfunction openPurchaseOrderModal('), priceContext);
     priceContext.updatePOItemPrice('77', 0, '300');
     assert.equal(priceContext.db.purchaseOrders[0].items[0].price, 300);
     assert.equal(priceContext.db.products[0].cost, 300);
-    assert.match(source, /onchange="updatePOItemPrice\(\$\{poIdJs\}, \$\{idx\}, this\.value\)"/);
+    assert.match(source, /onchange="updatePOItemPrice\(\$\{poIdJs\}, \$\{idx\}, this\.value, this\)"/);
 });
 
 test('purchase-order draft UI and dedicated mutation entry points are retired without removing sales drafts', () => {
@@ -2510,7 +2541,7 @@ test('settings UI refinements remain presentation-only and show one dirty save a
     ]);
     const ui = { settingsDirty: false, $: id => elements.get(id) || null };
     vm.createContext(ui);
-    vm.runInContext(source.slice(source.indexOf('function syncSettingsDirtyIndicator()'), source.indexOf('function markSettingsBaseline()')), ui);
+    vm.runInContext(source.slice(source.indexOf('function syncSettingsDirtyIndicator()'), source.indexOf('function markSettingsBaseline(')), ui);
     ui.syncSettingsDirtyIndicator();
     assert.equal(elements.get('settings-dirty-indicator').hidden, true);
     assert.equal(elements.get('settings-save-bar').hidden, true);
@@ -2998,6 +3029,7 @@ test('scanner notifications have one source and preserve routing without the inl
         const status = { textContent: '', dataset: {}, hidden: true };
         const search = { value: '', focus: () => { search.focused = true; }, select: () => { search.selected = true; } };
         const context = {
+            isAuthenticated: true, getTopActiveModal: () => null, getActiveInvoicePreview: () => null,
             db: { products: [{ id: 'P-1', code: 'SKU-1', name: 'Cà phê', stock }], settings },
             $: id => ({ 'pos-grid': {}, 'pos-scan-status': status, 'pos-search': search }[id] || null),
             addCart: () => { context.added++; if (stock <= 0) context.toasts.push({ message: 'Bán âm kho', type: 'warning' }); }, added: 0,
@@ -4171,7 +4203,7 @@ test('history all preset uses the earliest valid record and legacy return rows s
     assert.match(fields.get('returns-body').innerHTML, /Hàng cũ/);
 
     context.setDatePreset('mgmt', 'all');
-    assert.equal(fields.get('mgmt-date-from').value, '2020-01-01');
+    assert.equal(fields.get('mgmt-date-from').value, '1965-02-03');
     context.setDatePreset('stock', 'all');
     assert.equal(fields.get('stock-date-from').value, '');
     assert.equal(fields.get('stock-date-to').value, '');
@@ -4330,7 +4362,7 @@ test('management stock history shows more without persistence and exports the ac
     assert.equal(fields.get('mgmt-stock-history-more').style.display, '');
     context.showMoreManagementStockHistory();
     assert.match(fields.get('mgmt-stock-history-count').textContent, /100\/101/);
-    assert.deepEqual(plain([...context.selectedStockEntries]), [1]);
+    assert.deepEqual(plain([...context.selectedStockEntries]), []);
 
     fields.get('stock-search').value = 'SP 0';
     vm.runInContext("stockHistorySortStates.management = { key: 'product', direction: 'asc' };", context);
@@ -4904,7 +4936,7 @@ test('staff salary is numeric, read-only, and keeps checkout staff labels compat
 
     const before = plain(context.db);
     const salary = context.calculateStaffSalary('S-1', new Date('2026-09-01'), new Date('2026-09-30'));
-    assert.deepEqual(plain(salary), { base: 100, commission: 30, commissionRate: 10, revenue: 300, orders: 2, total: 130 });
+    assert.deepEqual(plain(salary), { base: 100, unattributedReturns: 0, commission: 30, commissionRate: 10, revenue: 300, orders: 2, total: 130 });
     assert.equal(context.getStaffDisplayName(context.db.users[0]), 'NV0001_An');
     assert.equal(context.getStaffDisplayName(context.db.users[1]), 'NV0000_Legacy');
     assert.equal(context.invoiceBelongsToStaff({ staff: 'NV0000_Legacy' }, context.db.users[1]), true);

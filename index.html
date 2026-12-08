@@ -560,10 +560,6 @@
                                 <table>
                                     <thead>
                                         <tr>
-                                            <th style="width:40px;text-align:center;"><input type="checkbox"
-                                                    id="select-all-inv-stock" onchange="toggleAllStockEntries(this)"
-                                                    style="width:18px;height:18px;cursor:pointer;" title="Chọn tất cả">
-                                            </th>
                                             <th class="sortable-th" data-stock-history-view="inventory" data-stock-history-sort-key="date" aria-sort="descending"><button type="button" class="sortable-header" onclick="toggleStockHistorySort('inventory','date')" title="Sắp xếp thời gian mới/cũ">Thời gian <span class="sort-indicator" aria-hidden="true">▼</span></button></th>
                                             <th class="stock-history-type">Loại</th>
                                             <th class="sortable-th" data-stock-history-view="inventory" data-stock-history-sort-key="product" aria-sort="none"><button type="button" class="sortable-header" onclick="toggleStockHistorySort('inventory','product')" title="Sắp xếp sản phẩm A-Z/Z-A">Sản phẩm <span class="sort-indicator" aria-hidden="true"></span></button></th>
@@ -2304,7 +2300,7 @@
                 <!-- Avatar Section -->
                 <div class="staff-avatar-editor">
                     <div class="staff-avatar-preview-wrap">
-                        <img id="u-avatar-preview" src=""
+                        <img id="u-avatar-preview"
                             class="staff-avatar-preview" style="display:none;">
                         <span id="u-avatar-placeholder" class="staff-avatar-placeholder">👤</span>
                     </div>
@@ -2457,7 +2453,7 @@
                     <div style="flex:1"><label class="label">Số lượng *</label><input type="number" id="si-qty"
                             min="0.001" step="0.001" value="1" oninput="updateStockTotal()"></div>
                     <div style="flex:1"><label class="label">Giá nhập</label><input type="text" id="si-price"
-                            oninput="formatMoneyInput(this); updateStockTotal()" placeholder="0"></div>
+                            oninput="formatMoneyInput(this, {allowFraction:true}); updateStockTotal()" placeholder="0"></div>
                     <div style="flex:1"><label class="label">Tổng tiền</label><input type="text" id="si-total" readonly
                             class="stock-in-total"></div>
                 </div>
@@ -2678,17 +2674,17 @@
                             </button>
                             <div class="date-filter-menu" id="return-date-filter-menu">
                                 <div class="date-filter-presets">
-                                    <button class="date-preset-btn active" onclick="setReturnDatePreset('all')">Tất
+                                    <button class="date-preset-btn active" onclick="setReturnDatePreset('all', this)">Tất
                                         cả</button>
-                                    <button class="date-preset-btn" onclick="setReturnDatePreset('today')">Hôm
+                                    <button class="date-preset-btn" onclick="setReturnDatePreset('today', this)">Hôm
                                         nay</button>
-                                    <button class="date-preset-btn" onclick="setReturnDatePreset('yesterday')">Hôm
+                                    <button class="date-preset-btn" onclick="setReturnDatePreset('yesterday', this)">Hôm
                                         qua</button>
-                                    <button class="date-preset-btn" onclick="setReturnDatePreset('week')">7 ngày
+                                    <button class="date-preset-btn" onclick="setReturnDatePreset('week', this)">7 ngày
                                         qua</button>
-                                    <button class="date-preset-btn" onclick="setReturnDatePreset('month')">30 ngày
+                                    <button class="date-preset-btn" onclick="setReturnDatePreset('month', this)">30 ngày
                                         qua</button>
-                                    <button class="date-preset-btn" onclick="setReturnDatePreset('custom')">Tùy
+                                    <button class="date-preset-btn" onclick="setReturnDatePreset('custom', this)">Tùy
                                         chọn...</button>
                                 </div>
                                 <div id="return-custom-date-section"
@@ -2971,6 +2967,7 @@
                         <option value="40x25">40 x 25 mm (Vừa)</option>
                         <option value="50x30">50 x 30 mm (Lớn)</option>
                         <option value="60x40">60 x 40 mm (Rất lớn)</option>
+                        <option value="100x50">100 x 50 mm</option>
                     </select>
                 </div>
 
@@ -3227,11 +3224,11 @@
             <div class="modal-footer management-modal-footer po-view-footer">
                 <button class="btn btn-secondary management-cancel" onclick="closeModal('po-view-modal')"
                     style="white-space:nowrap;">Đóng</button>
-                <button class="btn btn-warning" onclick="markPOAsPaid(currentViewPOId)" title="Đánh dấu thanh toán"
+                <button data-management-mutation class="btn btn-warning" onclick="markPOAsPaid(currentViewPOId)" title="Đánh dấu thanh toán"
                     style="white-space:nowrap;">💰 Đã Thanh Toán</button>
                 <button class="btn btn-secondary" onclick="printBatchLabelsForPO(currentViewPOId)" title="In tem"
                     style="white-space:nowrap;">🏷️ In tem</button>
-                <button class="btn" onclick="editPurchaseOrder(currentViewPOId)" title="Sửa đơn"
+                <button data-management-mutation class="btn" onclick="editPurchaseOrder(currentViewPOId)" title="Sửa đơn"
                     style="white-space:nowrap;">✏️ Sửa</button>
                 <button class="btn btn-primary" onclick="printCurrentPO()" style="white-space:nowrap;">🖨️ In
                     phiếu</button>
@@ -3456,6 +3453,7 @@
             <div class="modal-body quick-return-body" style="overflow-y:auto; max-height:65vh; padding:16px;">
                 <!-- Search Bar -->
                 <div class="mb-3">
+                    <div id="qr-customer-display" class="mb-2" aria-live="polite"></div>
                     <input type="text" id="qr-search" placeholder="🔍 Quét mã vạch hoặc tìm kiếm sản phẩm..."
                         oninput="filterQuickReturnProducts()" onkeydown="handleQuickReturnSearchKey(event)"
                         style="width:100%; padding:12px; font-size:14px; border-radius:8px;">

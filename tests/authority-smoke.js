@@ -56,7 +56,7 @@ if (!process.argv.includes('--electron-child')) {
             win.webContents.getPrintersAsync = async () => [];
             win.webContents.session.setPermissionRequestHandler((_wc, _permission, cb) => cb(false));
             win.webContents.session.on('will-download', (_event, item) => item.setSavePath(path.join(sandbox, 'downloads', path.basename(item.getFilename()))));
-            const run = code => win.webContents.executeJavaScript(code);
+            const run = async code => { try { return await win.webContents.executeJavaScript(code); } catch (error) { throw new Error('QA step: ' + code.slice(0,180) + '\n' + error.message, {cause:error}); } };
             const loaded = async () => {
                 for (let i = 0; i < 250; i++) { if (!win.webContents.isLoading() && await run("typeof dataLoadStatus!=='undefined'&&dataLoadStatus==='primary'")) { await wait(150); return; } await wait(20); }
                 throw Error('Initialization timeout');
@@ -75,7 +75,7 @@ if (!process.argv.includes('--electron-child')) {
                 evidence.denied.push({ repeat, operation, code: result.code });
             }
             assert.ok(await run('db.users.every(u=>!Object.hasOwn(u,"pass")&&!Object.hasOwn(u,"passwordHash"))'));
-            assert.equal((await run('desktop.data.loadBak()')).backup.exists, false);
+            assert.deepEqual(await run('desktop.data.loadBak()'), {ok:false,code:'FORBIDDEN',committed:false});
             fault = 'ack';
             evidence.checkout = await run(`(async()=>{router('pos');addCart('P');$('cart-cust').value='Fixture customer';await directCheckout();return{stock:db.products[0].stock,invoices:db.invoices.length,total:db.invoices[0].total,customer:db.custs.find(c=>c.id==='C'),cart:cart.length,owner:activeDataMutation===null};})()`);
             assert.equal(fault, null, 'genuine postcommit response loss injected');
@@ -94,6 +94,8 @@ if (!process.argv.includes('--electron-child')) {
             assert.equal(await login('staff'), 'staff');
             assert.equal(await run('db.products[0].stock'), 9);
             assert.equal(await login('manager'), 'manager');
+            const managerBackup = await run('desktop.data.loadBak()');
+            assert.equal(managerBackup.ok, true); assert.equal(managerBackup.backup.exists, fs.existsSync(primary + '.bak'));
             for (let repeat = 0; repeat < 2; repeat++) for (const kind of ['users', 'custs', 'name', 'code']) {
                 const data = JSON.parse(committed);
                 if (kind === 'users' || kind === 'custs') { data[kind][0].id = 7; data[kind][1].id = '7'; }
@@ -127,8 +129,9 @@ if (!process.argv.includes('--electron-child')) {
             console.log('UNKNOWN scenario:',JSON.stringify(evidence.unknownCommit));
             assert.equal(fault, null); assert.equal(evidence.unknownCommit.blocked, true); assert.equal(evidence.unknownCommit.cart, 1); assert.equal(evidence.unknownCommit.unchanged, true);
             assert.equal(JSON.parse(fs.readFileSync(primary,'utf8')).products[0].stock, 8);
-            await reload(); assert.equal(await run('db.products[0].stock'), 8);
+            await reload(); assert.equal(await run('db.products.length'), 0, 'reload keeps business data locked');
             assert.equal(await login('manager'), 'manager');
+            assert.equal(await run('db.products[0].stock'), 8);
             let release;
             writeGate = new Promise(resolve => { release = resolve; });
             await run("router('pos');addCart('P');$('cart-cust').value='Fixture customer';window.pendingCheckout=directCheckout();undefined;");
@@ -140,6 +143,7 @@ if (!process.argv.includes('--electron-child')) {
             assert.equal(win.isDestroyed(),true);
             assert.equal(JSON.parse(fs.readFileSync(primary,'utf8')).products[0].stock,7);
             app.emit('activate'); win=BrowserWindow.getAllWindows()[0]; await loaded();
+            assert.equal(await login('manager'), 'manager');
             assert.equal(await run('db.products[0].stock'),7); assert.equal(await run('db.invoices.length'),3);
             evidence.shutdownWaited = true;
             const fresh = async () => {
@@ -170,6 +174,7 @@ if (!process.argv.includes('--electron-child')) {
             evidence.purchase=await run(`(async()=>{openPurchaseOrderModal();$('po-supplier').value='N';$('po-code').value='FIXTURE-PO';currentPOItems=[{productId:'P',productName:'Fixture product',qty:5,price:600,total:3000}];$('po-is-paid').checked=false;await savePurchaseOrder();const po=db.purchaseOrders[0],created={stock:db.products[0].stock,debt:db.suppliers[0].debt,total:po.totalAmount,linked:db.stockHistory.some(h=>h.purchaseOrderId===po.id)};await markPOAsPaid(po.id);const paid=db.suppliers[0].debt;await markPOAsPaid(po.id);return{created,paid,unpaid:db.suppliers[0].debt,stock:db.products[0].stock,points:db.custs[1].points,totalBuy:db.custs[1].totalBuy};})()`);
             assert.deepEqual(evidence.purchase,{created:{stock:15,debt:3000,total:3000,linked:true},paid:0,unpaid:3000,stock:15,points:70,totalBuy:5000});
             await reload();
+            assert.equal(await login('admin'),'admin');
             assert.equal(await run('db.products[0].stock'),15);assert.equal(await run('db.suppliers[0].debt'),3000);
             assert.equal(await login('admin'),'admin');
             const createdId=await run("(async()=>{openUserModal();$('u-user').value='created-fixture';$('u-pass').value='created-fixture-pass';$('u-name').value='Created fixture';await saveUser();return db.users.find(u=>u.user==='created-fixture')?.id;})()");

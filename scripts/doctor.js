@@ -7,12 +7,16 @@ const requiredFiles = [
   'package.json',
   'package-lock.json',
   'main.js',
+  'preload.js',
+  'data-model.js',
+  'data-authority.js',
   'index.html',
   'script.js',
   'notification-events.js',
   'notifications.js',
   'responsive-tables.js',
   'styles.css',
+  'icon.png',
   path.join('build', 'icon.ico')
 ];
 

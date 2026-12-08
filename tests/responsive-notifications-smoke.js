@@ -48,6 +48,11 @@ if (!process.argv.includes('--electron-child')) {
         try {
             const win = BrowserWindow.getAllWindows()[0];
             assert.ok(win);
+            const execute = win.webContents.executeJavaScript.bind(win.webContents);
+            win.webContents.executeJavaScript = async (code, ...args) => {
+                try { return await execute(code, ...args); }
+                catch (error) { throw new Error('QA step: ' + code.slice(0, 180) + '\n' + error.message, {cause:error}); }
+            };
             win.webContents.on('will-navigate',(event,url)=>console.log('UI navigation',JSON.stringify({url:url||event.url,prevented:event.defaultPrevented})));
             win.webContents.on('did-finish-load',()=>console.log('UI document loaded'));
             if(scale)win.webContents.debugger.attach('1.3');
@@ -306,7 +311,7 @@ async function inspectTable(bodyId) {
     const first = body.querySelector('.hist-row,.returns-row') || body.rows[0];
     if(first?.classList.contains('hist-row'))toggleHistRow(first);
     if(first?.classList.contains('returns-row'))toggleReturnsRow(first);
-    const expected=bodyId==='hist-body'?7:bodyId==='returns-body'?7:8;
+    const expected=bodyId==='mgmt-stock-history-body'?8:7;
     const headers=[...table.tHead.rows[0].cells].filter(c=>getComputedStyle(c).display!=='none');
     if(compact && headers.length!==expected)throw new Error('Incorrect columns '+bodyId);
     const clipped=[],overlaps=[];

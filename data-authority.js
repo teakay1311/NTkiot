@@ -29,7 +29,7 @@ register('saveUser changeOwnPassword', operational, ['users']);
 register('delUser', ['admin'], ['users']);
 register('performUndo', operational, ['products', 'categories', 'custs', 'invoices', 'returns', 'stockHistory', 'suppliers', 'purchaseOrders']);
 register('background-save', operational, []);
-register('performBackup ensureUserCodes validateAllBarcodes migrateLegacyOrderDrafts', [], []);
+register('performBackup ensureUserCodes migrateLegacyOrderDrafts', [], []);
 register('fixInvalidBarcode', management, ['products']);
 register('confirmRestoreData', management, []);
 register('resetApp uninstallAppSettings', ['admin'], ['settings', 'drafts']);
@@ -332,6 +332,7 @@ function validateBusinessTransition(before, next, operation, actor, undoReceipt,
     } else if (['directCheckout','finishOrder'].includes(operation)) {
         unchanged(returns); requireBusiness(invoices.added.length === 1 && !invoices.changed.length && !invoices.removed.length);
         const inv = invoices.added[0], items = lines(inv.items), c = customer(inv.custId);
+        if (inv.staffId !== undefined) requireBusiness(model.sameId(inv.staffId, actor.id));
         requireBusiness(items.every(i => productMap.has(idKey(i.id))));
         const subtotal = items.reduce((s,i) => s + (i.lineTotal !== undefined ? Number(i.lineTotal) : Math.round(Number(i.price) * Number(i.qty))),0);
         const used = number(inv.pointsUsed), value = before.settings.pointsValue || 1000;
@@ -346,6 +347,7 @@ function validateBusinessTransition(before, next, operation, actor, undoReceipt,
     } else if (['checkoutReturn','checkoutReturnExchange','processQuickReturn','processQuickReturnExchange','processReturn'].includes(operation)) {
         requireBusiness(returns.added.length === 1 && !returns.removed.length && !returns.changed.length);
         const r = returns.added[0], ret = lines(returnLines(r),true), ex = lines(r.exchangeItems || [],true), c = customer(returnedId(r));
+        if (r.staffId !== undefined) requireBusiness(model.sameId(r.staffId, actor.id));
         requireBusiness(ret.length + ex.length > 0);
         if (['processReturn','processQuickReturn','processQuickReturnExchange'].includes(operation)) requireBusiness(ret.length > 0);
         if (operation === 'processQuickReturn') requireBusiness(ex.length === 0);
@@ -356,6 +358,7 @@ function validateBusinessTransition(before, next, operation, actor, undoReceipt,
         const exchanged = sum(ex);
         if (linkedReturn) {
             const inv = invoiceMap.get(idKey(r.invoiceId));
+            if (r.sourceStaffId !== undefined) requireBusiness(inv && model.sameId(r.sourceStaffId, model.resolveStaffId(inv, before.users)));
             requireBusiness(inv && (returnedId(r) == null && inv.custId == null || model.sameId(returnedId(r), inv.custId)));
             const previous = returnsByInvoice.get(idKey(inv.id)) || [];
             const quote = model.quoteLinkedReturn(inv, previous, ret.map(item => ({ invoiceLineIndex: item.invoiceLineIndex, qty: Number(item.qty) })));
@@ -402,18 +405,23 @@ function validateBusinessTransition(before, next, operation, actor, undoReceipt,
             return {targets:[],consumed:null};
         }
         const [old,inv] = invoices.changed[0]; requireBusiness(!linked(old.id));
-        requireBusiness(changedFields(old,inv).every(k => ['items','cust','custId','subtotal','discount','total','note','editedAt'].includes(k)));
+        requireBusiness(changedFields(old,inv).every(k => ['items','cust','custId','subtotal','discount','total','given','change','note','editedAt'].includes(k)));
         const oldItems=lines(old.items),items=lines(inv.items),oldCustomer=customer(old.custId),newCustomer=customer(inv.custId);
         const subtotal=items.reduce((s,i)=>s+(i.lineTotal!==undefined?Number(i.lineTotal):Math.round(Number(i.qty)*Number(i.price))),0);
         const financial=!same(old.items,items)||number(old.discount)!==number(inv.discount)||!model.sameId(old.custId??1,inv.custId??1);
-        requireBusiness(validNumber(inv.discount)&&Number(inv.discount)>=0&&number(inv.subtotal)===subtotal&&
+        requireBusiness(number(old.pointsUsed) <= 0 || model.sameId(old.custId ?? 1, inv.custId ?? 1));
+        if (financial || !same(old.given, inv.given) || !same(old.change, inv.change)) {
+            requireBusiness(validNumber(inv.given) && Number(inv.given) >= number(inv.total) &&
+                validNumber(inv.change) && Number(inv.change) === Number(inv.given) - number(inv.total));
+        }
+        requireBusiness(validNumber(inv.discount)&&Number(inv.discount)>=0&&(!financial || Number(inv.discount)<=subtotal)&&number(inv.subtotal)===subtotal&&
             number(inv.total)===(financial?Math.round(Math.max(0,subtotal-number(inv.discount)-number(old.pointsValue))/1000)*1000:number(old.total))&&
             (!financial||number(old.pointsUsed)<=0||validNumber(old.pointsValue)));
         const oldQuantities=new Map(),newQuantities=new Map();
         oldItems.forEach(i=>oldQuantities.set(idKey(i.id),(oldQuantities.get(idKey(i.id))||0)+Number(i.qty)));
         items.forEach(i=>newQuantities.set(idKey(i.id),(newQuantities.get(idKey(i.id))||0)+Number(i.qty)));
         const quantities=new Map([...new Set([...oldQuantities.keys(),...newQuantities.keys()])].map(key=>[key,(newQuantities.get(key)||0)-(oldQuantities.get(key)||0)]));
-        for(const[key,q]of quantities){const p=productMap.get(key);if(p)requireBusiness(q<=number(p.stock));}
+        for(const[key,q]of quantities){const p=productMap.get(key);if(p&&q>0)requireBusiness(q<=number(p.stock));}
         stock(oldItems,1);stock(items,-1);
         for(const[key,q]of quantities){const p=productMap.get(key);if(p&&q)history([{id:p.id,qty:Math.abs(q),price:p.cost||0}],-Math.sign(q),'invoice_edit',`Điều chỉnh do sửa HĐ ${inv.id}`,i=>Number(i.qty)*Number(i.price));}
         if(oldCustomer&&!model.sameId(oldCustomer.id,inv.custId)){oldCustomer.totalBuy=Math.max(0,number(oldCustomer.totalBuy)-number(old.total));if(enabled)oldCustomer.points=Math.max(0,number(oldCustomer.points)-earned(number(old.total))+number(old.pointsUsed));}
@@ -558,7 +566,7 @@ class DataAuthority {
                 if (operation !== 'changeOwnPassword' || !model.sameId(old.id, actor.id) || !same(publicUser(old), target) ||
                     typeof change.newPassword !== 'string' || change.newPassword.length < 3 || !await verifyPassword(old, change.oldPassword)) fail('FORBIDDEN');
             } else {
-                if (operation !== 'saveUser' || !(actor.role === 'admin' || actor.role === 'manager' && old.role === 'staff' || actor.role === 'staff' && model.sameId(actor.id, old.id))) fail('FORBIDDEN');
+                if (operation !== 'saveUser' || !(actor.role === 'admin' || actor.role === 'manager' && (old.role === 'staff' || model.sameId(actor.id, old.id)) || actor.role === 'staff' && model.sameId(actor.id, old.id))) fail('FORBIDDEN');
                 if (actor.role === 'staff' && change.newPassword !== undefined) fail('FORBIDDEN');
                 const allowed = actor.role === 'admin' ? [...profileFields, 'role', 'baseSalary', 'commission'] : profileFields;
                 if (changedFields(publicUser(old), target).some(key => !allowed.includes(key))) fail('FORBIDDEN');
@@ -580,16 +588,7 @@ class DataAuthority {
     }
     async authorize(next, payload) {
         let policy = typeof payload.operation === 'string' && Object.hasOwn(policies, payload.operation) ? policies[payload.operation] : null;
-        if (payload.operation === 'migrateLegacyOrderDrafts') {
-            if (this.epoch > 1 || next.users.some(hasCredential)) fail('FORBIDDEN');
-            const oldDrafts = this.data.drafts.invoices;
-            const additions = next.drafts?.invoices?.filter(draft => !oldDrafts.some(old => model.sameId(old.id, draft.id)));
-            if (!additions || additions.some(draft => !String(draft.id).startsWith('DRAFT-legacy-') || !Array.isArray(draft.data?.items))) fail('INVALID_DATA');
-            const expected = { ...this.publicData(), drafts: { ...this.data.drafts, invoices: [...additions, ...oldDrafts] } };
-            if (!same(expected, next)) fail('FORBIDDEN');
-            next.users = this.data.users;
-            return null;
-        }
+        if (payload.operation === 'migrateLegacyOrderDrafts') fail('FORBIDDEN'); // Desktop startup owns the canonical migration.
         if (payload.operation === 'performBackup') {
             const receipt = this.backupReceipts.get(payload.backupReceiptId);
             if (!receipt || receipt.revision !== this.revision || receipt.epoch !== this.epoch || next.users.some(hasCredential)) fail('FORBIDDEN');
@@ -667,7 +666,31 @@ class DataAuthority {
             if (debtLogs.length !== 1 || debtLogs[0].action !== result.action || debtLogs[0].detail !== result.detail ||
                 debtLogs[0].user !== (actor.name || 'System')) fail('FORBIDDEN');
         }
-        if (['saveStockIn','saveStockOut','saveInventoryCheck','deleteStockEntry','confirmBulkDeleteStockEntries'].includes(payload.operation)) recordChanges(this.data.products,next.products,['stock']);
+        if (['saveProd','saveQuickEditProduct','confirmImport','savePurchaseOrder','updatePOItemPrice'].includes(payload.operation)) {
+            for (const product of next.products) {
+                const old = unique(this.data.products, product.id);
+                for (const field of ['price','cost','wholesalePrice']) {
+                    if (Object.hasOwn(product, field) && (!old || !same(old[field], product[field])) && (!validNumber(product[field]) || Number(product[field]) < 0)) fail('INVALID_DATA');
+                }
+                if (Object.hasOwn(product, 'minWholesaleQty') && (!old || !same(old.minWholesaleQty, product.minWholesaleQty)) &&
+                    (!Number.isInteger(Number(product.minWholesaleQty)) || Number(product.minWholesaleQty) <= 0)) fail('INVALID_DATA');
+            }
+        }
+        if (payload.operation === 'saveStockIn') {
+            recordChanges(this.data.products, next.products, ['stock', 'cost']);
+            const added = next.stockHistory.length - this.data.stockHistory.length;
+            const entry = next.stockHistory[0];
+            if (added !== 1 || !same(next.stockHistory.slice(1), this.data.stockHistory) || entry?.type !== 'in' ||
+                !validNumber(entry.qty) || Number(entry.qty) <= 0 || !validNumber(entry.price) || Number(entry.price) < 0 ||
+                Number(entry.total) !== Number(entry.qty) * Number(entry.price)) fail('FORBIDDEN');
+            const target = unique(this.data.products, entry.productId);
+            if (!target) fail('FORBIDDEN');
+            const expected = this.data.products.map(product => model.sameId(product.id, target.id)
+                ? { ...product, stock: number(product.stock) + Number(entry.qty), ...(Number(entry.price) > 0 ? { cost: Number(entry.price) } : {}) }
+                : product);
+            if (!same(next.products, expected)) fail('FORBIDDEN');
+        }
+        if (['saveStockOut','saveInventoryCheck','deleteStockEntry','confirmBulkDeleteStockEntries'].includes(payload.operation)) recordChanges(this.data.products,next.products,['stock']);
         if (['saveDraft', 'deleteDraft', 'saveCartAsDraft'].includes(payload.operation) && !same(this.data.drafts.purchaseOrders, next.drafts.purchaseOrders)) fail('FORBIDDEN');
         if (payload.operation === 'performUndo' && actor.role === 'staff') {
             recordChanges(this.data.products, next.products, ['stock']);

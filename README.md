@@ -51,6 +51,16 @@ npm run build:win
 
 Hướng dẫn chi tiết nằm trong [HUONG_DAN_BUILD_WINDOWS.md](HUONG_DAN_BUILD_WINDOWS.md).
 
+## Build macOS
+
+```bash
+npm run build:mac
+```
+
+Lệnh này tạo DMG cho máy Mac Apple Silicon (ARM64). Bản Windows mặc định dùng x64.
+Tải bộ cài tại [GitHub Releases](https://github.com/teakay1311/NTkiot/releases/latest).
+DMG được ký ad-hoc, chưa được Apple notarize; bộ cài Windows chưa có chữ ký nhà phát hành.
+
 Các file build trong `dist/` không được commit vào source repository. Bộ cài đặt có thể được phát hành riêng bằng GitHub Release.
 
 ## License
