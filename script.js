@@ -478,6 +478,13 @@ const parseVN = (str) => {
     return parseFloat(str.toString().replace(/\./g, '').replace(',', '.')) || 0;
 };
 
+function parseNonNegativeMoneyInput(value) {
+    const text = String(value ?? '').trim().replace(/\./g, '').replace(',', '.');
+    if (!/^\d+(?:\.\d+)?$/.test(text)) return null;
+    const amount = Number(text);
+    return Number.isFinite(amount) && amount >= 0 ? amount : null;
+}
+
 function createProductLookup(products = db?.products || []) {
     const lookup = new Map();
     products.forEach(product => lookup.set(String(product?.id), product));
@@ -652,10 +659,58 @@ let globalBarcodeBuffer = '';
 let desktopRevision = null;
 let desktopSessionEpoch = null;
 let authTransitionPending = false;
+let businessDataReady = !desktop?.auth;
 
 function acceptDesktopSession(result) {
     desktopRevision = result.revision;
     desktopSessionEpoch = result.sessionEpoch;
+}
+
+function createLockedData(settings = {}) {
+    return { products: [], categories: [], users: [], custs: [], invoices: [], suppliers: [], stockHistory: [], returns: [], activityLog: [], purchaseOrders: [],
+        drafts: { invoices: [], purchaseOrders: [], products: [] }, settings: NTKIOTDataModel.bootstrapSettings(settings) };
+}
+
+function adoptDesktopPayload(result) {
+    acceptDesktopSession(result);
+    businessDataReady = !!(result.ok && result.actor && result.data);
+    db = businessDataReady ? normalizeDataShape(result.data) : createLockedData(result.bootstrap || {});
+    timeOffset = db.settings.timeOverrideEnabled === true ? toFiniteNumber(db.settings.timeOffset) : 0;
+    if (typeof NTKIOTNotifications !== 'undefined') NTKIOTNotifications.commit(db.settings.notificationPreferences);
+}
+
+function clearWorkingSession() {
+    settingsDirty = false; pendingSettingsRoute = null; settingsSavedFingerprint = ''; settingsLoadToken++;
+    resetPosBarcode();
+    cart = []; cust = null; returnItems = []; exchangeItems = []; modalExchangeItems = [];
+    qrReturnItems = []; qrExchangeItems = []; qrCustomer = null; currentReturnInvoice = null; currentInvoice = null; currentViewPOId = null;
+    inventoryCheckData = {}; isReturnExchangeMode = false; isQuickReturnMode = false; activeReturnCart = 'return';
+    currentPOItems = []; editingPOId = null; editingInvoiceId = null; editingInvoiceItems = [];
+    batchLabelItems = []; scannedProduct = null; labelProduct = null;
+    selectedProducts.clear(); selectedInvoices.clear(); selectedReturns.clear(); selectedStockEntries.clear();
+    clearPOPaymentSelection(); clearImportCandidate();
+    invoiceTabs = [{ id: 1, name: 'Đơn 1', cart: [], cust: null, returnItems: [], exchangeItems: [], discount: 0, discountType: 'amount', payment: {} }];
+    activeTabId = 1; nextTabId = 2; window.orderNote = ''; _lastCartHash = '';
+    mgmtReportData = { orders: [], fromDate: getAppDate(), toDate: getAppDate(), analysis: analyzeInvoices([]), reconciliation: null };
+    reportModalData = { orders: [], fromDate: getAppDate(), toDate: getAppDate(), analysis: analyzeInvoices([]), reconciliation: null };
+    document.querySelectorAll('.view.active, .modal-overlay.active:not(#login-modal)').forEach(node => node.classList.remove('active'));
+    for (const id of ['pos-grid','cart-list','hist-body','returns-body','prod-body','cust-body-manage','suppliers-body','supplier-body','user-body','user-cards-container',
+        'user-detail-body','invoice-detail-body','po-view-content','po-history-list','po-items-body','staff-salary-body','report-viewer-content','generic-modal-content',
+        'stock-history-body','mgmt-stock-history-body','inv-stock-history-body','return-recent-list','modal-return-items-list','drafts-modal-list','batch-label-items']) {
+        const node = $(id); if (node) node.textContent = '';
+    }
+    document.querySelectorAll('.view input, .view textarea, .modal-overlay:not(#login-modal) input, .modal-overlay:not(#login-modal) textarea').forEach(input => {
+        input.value = ''; if ('checked' in input) input.checked = false;
+    });
+    const sessionDefaults = { 'cart-pay-method': 'CASH', 'pay-method': 'CASH', 'discount-type': 'amount', 'pos-cat': '', 'staff-period': 'month' };
+    document.querySelectorAll('.view:not(#settings-view) select, .modal-overlay:not(#login-modal) select').forEach(select => {
+        const initial = Array.from(select.options).find(option => option.defaultSelected) || select.options[0];
+        if (initial) select.value = initial.value;
+    });
+    Object.entries(sessionDefaults).forEach(([id, value]) => { if ($(id)) $(id).value = value; });
+    document.querySelectorAll('iframe').forEach(frame => frame.remove());
+    if ($('set-qr-view')) $('set-qr-view').removeAttribute('src');
+    syncSettingsDirtyIndicator();
 }
 
 function desktopRequestOptions(operation, extra = {}) {
@@ -694,7 +749,7 @@ async function signInAsDefaultAdmin(options = {}) {
     if (desktop?.auth) {
         const result = await desktop.auth.current();
         if (!result?.ok || !result.actor) return false;
-        acceptDesktopSession(result);
+        adoptDesktopPayload(result);
         admin = db.users.find(user => sameStoredId(user.id, result.actor.id));
     }
     if (!admin) {
@@ -704,7 +759,10 @@ async function signInAsDefaultAdmin(options = {}) {
         return false;
     }
 
-    if (!isAuthenticated || !sameStoredId(currUser?.id, admin.id)) clearSessionUndo();
+    if (!isAuthenticated || !sameStoredId(currUser?.id, admin.id)) {
+        clearSessionUndo();
+        resetPosBarcode();
+    }
     currUser = admin;
     isAuthenticated = true;
     if ($('log-p')) $('log-p').value = '';
@@ -732,6 +790,7 @@ let pendingUnsavedTabId = null;
 
 // Create a new invoice tab
 function createNewInvoiceTab() {
+    cancelPosBarcode();
     // Save current cart to active tab first
     saveCurrentTabState();
 
@@ -774,11 +833,7 @@ function switchTab(tabId) {
     posSelectedIndex = -1;
     posSelectedProductId = null;
     isNavigatingProducts = false;
-    globalBarcodeBuffer = '';
-    if (globalBarcodeTimeout) {
-        clearTimeout(globalBarcodeTimeout);
-        globalBarcodeTimeout = null;
-    }
+    cancelPosBarcode();
 
     renderInvoiceTabs();
     renderCart();
@@ -805,7 +860,7 @@ function closeTab(tabId, event) {
     }
 
     // Confirm if tab has items
-    if (tab && tab.cart.length > 0) {
+    if (tab && (tab.cart.length > 0 || tab.returnItems?.length || tab.exchangeItems?.length)) {
         if (!confirm(`Đơn "${tab.name}" có ${tab.cart.length} sản phẩm. Đóng và xóa?`)) {
             return;
         }
@@ -867,7 +922,7 @@ function getSaleTabFingerprint(tab) {
         })),
         customer: tab.cust ? { id: tab.cust.id, name: tab.cust.name } : null,
         discount: tab.discount || 0,
-        discountType: tab.discountType || 'amount'
+        discountType: tab.discountType || 'amount', payment: tab.payment || {}
     });
 }
 
@@ -920,6 +975,8 @@ function saveCurrentTabState() {
         tab.cust = cust ? { ...cust } : null; // Deep copy customer object
         tab.discount = parseInt(($('cart-discount')?.value || '0').replace(/\D/g, '')) || 0;
         tab.discountType = $('discount-type')?.value || 'amount';
+        tab.payment = { method: $('cart-pay-method')?.value || 'CASH', given: $('cart-customer-give')?.value || '',
+            usePoints: $('cart-use-points')?.checked === true, points: $('cart-points-input')?.value || '', note: window.orderNote || '' };
 
         // Save return/exchange state per tab
         tab.returnItems = returnItems.map(item => ({ ...item }));
@@ -932,6 +989,7 @@ function saveCurrentTabState() {
 
 // Load tab state into current cart
 function loadTabState(tabId) {
+    cancelPosBarcode();
     const tab = invoiceTabs.find(t => t.id === tabId);
     if (tab) {
         cart = tab.cart.map(item => ({ ...item })); // Deep copy cart items
@@ -941,6 +999,13 @@ function loadTabState(tabId) {
         if ($('cart-discount')) $('cart-discount').value = tab.discount || 0;
         if ($('discount-type')) $('discount-type').value = tab.discountType || 'amount';
         if ($('cart-cust')) $('cart-cust').value = cust?.name || '';
+        const payment = tab.payment || {};
+        if ($('cart-pay-method')) $('cart-pay-method').value = payment.method || 'CASH';
+        if ($('cart-customer-give')) $('cart-customer-give').value = payment.given || '';
+        if ($('cart-use-points')) $('cart-use-points').checked = payment.usePoints === true;
+        if ($('cart-points-input')) $('cart-points-input').value = payment.points || '';
+        window.orderNote = payment.note || '';
+        _lastCartHash = '';
 
         // Load return/exchange state per tab
         returnItems = (tab.returnItems || []).map(item => ({ ...item }));
@@ -976,7 +1041,7 @@ function renderInvoiceTabs() {
                  draggable="true"
                  onclick="switchTab(${tab.id})">
                 <span class="tab-name">${escapeHtml(tab.name)}</span>
-                ${hasItems ? `<span class="tab-badge">${itemCount}</span>` : ''}
+                ${hasItems ? `<span class="tab-badge">${formatQty(itemCount)}</span>` : ''}
                 ${invoiceTabs.length > 1 ? `<span class="tab-close" data-icon-tooltip="Đóng đơn" aria-label="Đóng đơn" onclick="closeTab(${tab.id}, event)">×</span>` : ''}
             </div>
         `;
@@ -1140,6 +1205,7 @@ let selectedProducts = new Set();
 let selectedInvoices = new Set();
 let selectedReturns = new Set();
 let selectedStockEntries = new Set();
+let stockSelectionView = null;
 
 // UNDO SYSTEM - Ctrl+Z support
 const undoStack = [];
@@ -1183,6 +1249,13 @@ async function performUndo() {
 
     const pendingAction = undoStack[undoStack.length - 1];
     if (pendingAction) {
+        if (pendingAction.type === UNDO_ACTIONS.CLEAR_CART && pendingAction.data?.tabId != null) {
+            const source = invoiceTabs.find(tab => tab.id === pendingAction.data.tabId);
+            if (!source || !isRegularSaleTab(source) || source.cart.length ||
+                source.id === activeTabId && (cart.length || isReturnExchangeMode || isReturnMode())) {
+                return toast('Không thể ghi đè đơn hiện tại khi hoàn tác. Giữ trống tab nguồn để phục hồi.', 'warning', true, 'system.loi');
+            }
+        }
         const managerActions = [UNDO_ACTIONS.DELETE_PRODUCT, UNDO_ACTIONS.EDIT_PRODUCT, UNDO_ACTIONS.DELETE_CATEGORY,
             UNDO_ACTIONS.DELETE_SUPPLIER, UNDO_ACTIONS.DELETE_STOCK_ENTRY, UNDO_ACTIONS.DELETE_PURCHASE_ORDER];
         const operationalActions = [UNDO_ACTIONS.DELETE_INVOICE, UNDO_ACTIONS.DELETE_CUSTOMER, UNDO_ACTIONS.RETURN_GOODS, UNDO_ACTIONS.CLEAR_CART];
@@ -1276,15 +1349,28 @@ async function performUndo() {
             break;
 
         case UNDO_ACTIONS.CLEAR_CART:
-            // Deep copy each item to prevent shared references
-            cart = action.data.map(item => ({ ...item }));
-            renderCart();
-            message = `Đã khôi phục giỏ hàng (${cart.length} sản phẩm)`;
-            break;
+            {
+                const data = Array.isArray(action.data) ? { items: action.data, tabId: activeTabId } : action.data;
+                const source = invoiceTabs.find(tab => tab.id === data.tabId);
+                if (source) {
+                    source.cart = data.items.map(item => ({ ...item }));
+                    source.draftId = data.draftId || null; source.savedFingerprint = data.savedFingerprint || '';
+                    if ('discount' in data) source.discount = data.discount;
+                    if ('discountType' in data) source.discountType = data.discountType;
+                    if ('cust' in data) source.cust = data.cust ? { ...data.cust } : null;
+                    if (data.payment) source.payment = { ...data.payment };
+                    if (source.id === activeTabId) loadTabState(source.id);
+                    refreshInvoiceTabDirty(source);
+                } else cart = data.items.map(item => ({ ...item }));
+                renderCart(); renderInvoiceTabs();
+                mutationToken.committed = true;
+                showToast('Đã khôi phục giỏ hàng nguồn.', 'success', true, 'pos.performUndo.message');
+                return true;
+            }
 
         case UNDO_ACTIONS.DELETE_CATEGORY:
             if (!db.categories) db.categories = [];
-            db.categories.push(action.data);
+            if (!db.categories.includes(action.data)) db.categories.push(action.data);
             renderCategories();
             message = `Đã khôi phục danh mục "${action.data}"`;
             break;
@@ -1415,6 +1501,7 @@ async function performUndo() {
         return;
     }
     if (afterPersist) afterPersist();
+    ['renderPos','renderSuppliers','renderProdTable','renderStockHistory'].forEach(name => { if (typeof globalThis[name] === 'function') globalThis[name](); });
     showToast(message, 'success', true, "pos.performUndo.message");
 
     } catch (error) { return reportDataMutationFailure(mutationToken, error); }
@@ -1735,8 +1822,8 @@ async function loadPersistedData() {
     if (desktop?.auth) {
         const loaded = await desktop.data.loadPrimary();
         if (!loaded?.ok) return { ...result, saveBlocked: true, errors: [loaded?.code || 'IO_FAILED'] };
-        acceptDesktopSession(loaded);
-        return { ...result, data: normalizeDataShape(loaded.data), source: loaded.source, saveBlocked: loaded.saveBlocked, errors: loaded.errors || [] };
+        adoptDesktopPayload(loaded);
+        return { ...result, data: db, source: loaded.source, saveBlocked: loaded.saveBlocked, errors: loaded.errors || [] };
     }
     let primary = null;
     if (typeof desktop?.data?.loadPrimary === 'function') {
@@ -1814,7 +1901,7 @@ function shouldBackupNow() {
     if (!db.settings.lastBackupAt) return true;
     const last = new Date(db.settings.lastBackupAt).getTime();
     if (!Number.isFinite(last)) return true;
-    return Date.now() - last >= getBackupIntervalMs();
+    return getAppDate().getTime() - last >= getBackupIntervalMs();
 }
 
 function getBackupLimit(value = db.settings.backupLimit) {
@@ -1869,7 +1956,7 @@ async function init() {
                 saveBlockedReason = 'Không thể ghi lại dữ liệu đã phục hồi. Dữ liệu gốc và backup vẫn được giữ nguyên.';
             }
         }
-        if (!saveBlockedReason && typeof migrateLegacyOrderDrafts === 'function') await migrateLegacyOrderDrafts();
+        if (!desktop?.auth && !saveBlockedReason && typeof migrateLegacyOrderDrafts === 'function') await migrateLegacyOrderDrafts();
         if (!desktop?.auth && !saveBlockedReason && typeof ensureUserCodes === 'function') await ensureUserCodes();
         if (!desktop?.auth && !saveBlockedReason && typeof validateAllBarcodes === 'function') await validateAllBarcodes();
     } catch (e) {
@@ -2003,7 +2090,8 @@ function setupEnterKeyHandlers() {
 
     document.addEventListener('keydown', function (e) {
         // Only respond to Enter key
-        if (e.key !== 'Enter') return;
+        if (e.key !== 'Enter' || e.defaultPrevented || e.isComposing) return;
+        if (e.target.closest?.('button, a, [role=button]')) return;
 
         // Skip if on textarea (allow Enter for new lines)
         if (e.target.tagName === 'TEXTAREA') return;
@@ -2012,6 +2100,7 @@ function setupEnterKeyHandlers() {
         for (const [modalId, saveFunc, excludedInputs] of modalConfigs) {
             const modal = $(modalId);
             if (!modal || !modal.classList.contains('active')) continue;
+            const top = getTopActiveModal(); if (top && top !== modal) continue;
 
             // Skip if in excluded input (like search fields)
             if (excludedInputs.includes(e.target.id)) continue;
@@ -2371,6 +2460,8 @@ function isLoginModalActive() {
 }
 
 function showLoginModal() {
+    clearWorkingSession();
+    if (desktop?.auth) { businessDataReady = false; db = createLockedData(db.settings); }
     clearSessionUndo();
     currUser = null;
     isAuthenticated = false;
@@ -2400,6 +2491,7 @@ function isModalTextEditingShortcut(e, modal) {
 }
 
 function handleGlobalShortcuts(e) {
+    if (e.defaultPrevented) return;
     const key = e.key;
     const isCtrl = e.ctrlKey;
     const isAlt = e.altKey;
@@ -2464,6 +2556,8 @@ function handleGlobalShortcuts(e) {
         }
     }
 
+    if (!isViewActive('pos-view') && ['clear','pay','customer','discount','note','save','category'].some(action => matchesShortcut(shortcuts[action] || defaultShortcuts[action]?.key, e))) return;
+
     // Focus search (default: F1)
     if (matchesShortcut(shortcuts.search || 'F1', e)) {
         consumeShortcut();
@@ -2478,7 +2572,9 @@ function handleGlobalShortcuts(e) {
     // Clear cart (default: F2, with Electron fallback for the default key)
     const clearShortcut = shortcuts.clear || 'F2';
     if (matchesShortcut(clearShortcut, e) || (clearShortcut === 'F2' && (e.keyCode === 113 || e.code === 'F2'))) {
+        if (!isViewActive('pos-view')) return;
         consumeShortcut();
+        if (!(cart.length || returnItems.length || exchangeItems.length) || !confirm('Huỷ đơn hàng hiện tại?')) return;
         clearCart();
         toast('🗑️ Đã xoá giỏ hàng', 'info', true, "pos.da-xoa-gio-hang");
         return;
@@ -2777,7 +2873,9 @@ async function resetShortcuts() {
             return;
         }
         renderShortcutsSettings();
-        markSettingsBaseline();
+        updateShortcutLabels();
+        $('keyboard-help-modal')?.remove();
+        markSettingsBaseline(['shortcuts']);
         toast('Đã khôi phục phím tắt mặc định!', 'success', true, "system.da-khoi-phuc-phim-tat-mac-dinh");
     }
 
@@ -2800,7 +2898,7 @@ async function saveShortcuts() {
     }
     // Update all UI labels with new shortcuts
     updateShortcutLabels();
-    markSettingsBaseline();
+    markSettingsBaseline(['shortcuts']);
     toast('✓ Đã lưu cấu hình phím tắt!', 'success', true, "system.da-luu-cau-hinh-phim-tat");
 
     } catch (error) { return reportDataMutationFailure(mutationToken, error); }
@@ -2893,6 +2991,7 @@ async function applyTheme(theme, persist = false) {
     const previousTheme = db?.settings?.theme;
     if (!theme) theme = 'light';
     document.body.setAttribute('data-theme', theme);
+    document.documentElement.setAttribute('data-theme', theme);
     if ($('set-theme')) $('set-theme').value = theme;
 
     // Save theme to settings when changed by user
@@ -2901,6 +3000,7 @@ async function applyTheme(theme, persist = false) {
         if (!await saveMutationNow(mutationToken)) {
             db.settings.theme = previousTheme;
             document.body.setAttribute('data-theme', previousTheme || 'light');
+            document.documentElement.setAttribute('data-theme', previousTheme || 'light');
             if ($('set-theme')) $('set-theme').value = previousTheme || 'light';
             return;
         }
@@ -3041,6 +3141,20 @@ async function cleanupBackupsNow() {
 }
 
 async function performBackup(options = {}) {
+    if (desktop?.auth && ['scheduled','startup-due'].includes(options.reason)) {
+        if (authTransitionPending) return false;
+        if (activeDataMutation || _saveInProgress) return enqueueBackgroundDataJob('backup', options, () => performBackup(options));
+        const mutationToken = beginDataMutation('performBackup', { allowBootstrap: true, coordinationOnly: true });
+        if (!mutationToken) return false;
+        try {
+            const result = await desktop.data.createBackup(undefined, undefined, options);
+            if (!result?.ok || !result.metadataCommitted) return false;
+            acceptDesktopSession(result); if (result.stamp) db.settings.lastBackupAt = result.stamp;
+            mutationToken.committed = true;
+            return !result.skipped;
+        } catch (error) { logRendererEvent('backup-failed', { error: serializeError(error) }); return false; }
+        finally { finishDataMutation(mutationToken); }
+    }
     if (activeDataMutation || _saveInProgress) return enqueueBackgroundDataJob('backup', options, () => performBackup(options));
     const mutationToken = beginDataMutation('performBackup');
     if (!mutationToken) return false;
@@ -3104,7 +3218,8 @@ function restoreDataTree(snapshot) {
     return target;
 }
 
-function beginDataMutation(owner, { allowBlocked = false } = {}) {
+function beginDataMutation(owner, { allowBlocked = false, allowBootstrap = false, coordinationOnly = false } = {}) {
+    if (desktop?.auth && !businessDataReady && !allowBootstrap) return null;
     if (authTransitionPending || activeDataMutation || _saveInProgress || saveSuppressed || (!allowBlocked && saveBlockedReason)) {
         toast('Đang lưu dữ liệu hoặc dữ liệu đang bị khóa, vui lòng thử lại sau.', 'warning', true, "system.dang-luu-du-lieu-hoac-du-lieu-dang-bi-khoa");
         return null;
@@ -3115,8 +3230,8 @@ function beginDataMutation(owner, { allowBlocked = false } = {}) {
         return null;
     }
     const token = { owner, userId: getCurrentUserRecord()?.id, session: undoSession, sourceTabId: activeTabId,
-        state: 'Applying', committed: false,
-        data: owner === 'background-save' || sharedSnapshotMutations.has(owner) ? null : captureDataTree(db),
+        state: 'Applying', committed: false, coordinationOnly,
+        data: coordinationOnly || owner === 'background-save' || sharedSnapshotMutations.has(owner) ? null : captureDataTree(db),
         rollback: null, undo: undoStack.slice(), externalLogs: [] };
     activeDataMutation = token;
     return token;
@@ -3125,7 +3240,8 @@ function beginDataMutation(owner, { allowBlocked = false } = {}) {
 function finishDataMutation(token) {
     if (!token || token.state === 'Settled' || token.state === 'Blocked') return;
     try {
-        if (!token.committed) {
+        // A coordination-only backup has not edited local data or Undo before receiving its receipt.
+        if (!token.committed && !token.coordinationOnly) {
             token.state = 'Rolling back';
             if (token.rollback) token.rollback();
             else if (token.data) db = restoreDataTree(token.data);
@@ -3405,7 +3521,7 @@ Tiếp tục gỡ cài đặt?`;
         // Log the uninstall action
         logActivity('Gỡ cài đặt', 'Đã xóa cài đặt và cache, giữ lại dữ liệu hàng hóa');
         if (!await saveMutationNow(mutationToken)) {
-            db = previousDb;
+            if (mutationToken.state !== 'Blocked') db = previousDb;
             return;
         }
 
@@ -3561,6 +3677,7 @@ async function confirmRestoreData() {
         try { result = await desktop.data.commitRestore(request); }
         catch (_) { try { result = await desktop.data.getCommitStatus(request.requestId); } catch (_) { result = null; } }
         if (!result?.committed) {
+            if (result?.code === 'STALE_STATE' && result.committed === false) clearRestoreCandidate();
             if (result?.committed !== false) {
                 mutationToken.state = 'Blocked';
                 saveBlockedReason = 'Chưa xác định kết quả khôi phục. Hãy tải lại để đối chiếu.';
@@ -3629,7 +3746,7 @@ function clearImportCandidate() {
 }
 
 function openImportModal(type) {
-    if (type === 'products' && !canMutateManagement()) return;
+    if (!canMutateManagement()) return;
     const modal = $('import-modal');
     clearImportCandidate();
     modal.classList.remove('import-customers');
@@ -3737,7 +3854,10 @@ function parseCSV(text) {
 function parseJSON(text) {
     try {
         const parsed = JSON.parse(text);
-        return Array.isArray(parsed) ? parsed : (parsed.data || parsed.items || parsed.products || parsed.customers || []);
+        if (Array.isArray(parsed)) return parsed;
+        const type = $('import-type')?.value;
+        const selected = type === 'customers' ? (parsed.customers ?? parsed.custs ?? parsed.data ?? parsed.items) : (parsed.products ?? parsed.data ?? parsed.items);
+        return Array.isArray(selected) ? selected : [];
     } catch (e) {
         console.error('JSON parse error:', e);
         toast('Lỗi đọc file JSON', 'error', true, "system.loi-doc-file-json");
@@ -3746,7 +3866,7 @@ function parseJSON(text) {
 }
 
 function parseExcel(buffer) {
-    if (!XLSX) {
+    if (typeof XLSX === 'undefined' || !XLSX) {
         toast("Thư viện Excel không khả dụng!", "error", true, "system.thu-vien-excel-khong-kha-dung");
         return [];
     }
@@ -3835,16 +3955,25 @@ async function confirmImport() {
     if (importedData.length === 0) return toast("Không có dữ liệu để nhập!", "error", true, "system.khong-co-du-lieu-de-nhap");
     if (Object.keys(importColumnMap).length === 0) return toast("Không nhận dạng được cột dữ liệu!", "error", true, "system.khong-nhan-dang-duoc-cot-du-lieu");
 
+    let invalidRows = 0;
     const mappedRows = importedData.map(row => {
         const mapped = {};
-        Object.entries(importColumnMap).forEach(([src, dst]) => {
-            mapped[dst] = row[src];
-        });
+        Object.entries(importColumnMap).forEach(([src, dst]) => { mapped[dst] = row[src]; });
+        for (const field of ['name','code','phone','addr','email','group','note','cat','unit']) {
+            if (Object.hasOwn(mapped, field)) mapped[field] = String(mapped[field] ?? '').trim();
+        }
         return mapped;
+    }).filter(mapped => {
+        const valid = (type !== 'customers' || !!mapped.name) && ['price','cost','stock'].every(field =>
+            mapped[field] === undefined || mapped[field] === '' || Number.isFinite(parseImportedNumber(mapped[field], NaN)) &&
+            (field === 'stock' || parseImportedNumber(mapped[field], NaN) >= 0));
+        if (!valid) invalidRows++;
+        return valid;
     });
+    if (!mappedRows.length) return toast('Không có dòng hợp lệ để nhập.', 'warning', true, 'system.loi');
 
     let preparedProducts = null;
-    let preSkippedCount = 0;
+    let preSkippedCount = invalidRows;
     if (type === 'products') {
         const productKey = value => String(value ?? '').toLowerCase().trim();
         const seenCodes = new Set();
@@ -3914,6 +4043,7 @@ async function confirmImport() {
                     cat: mapped.cat || existing.cat,
                     unit: mapped.unit || existing.unit
                 });
+                if (existing.cat && !db.categories.includes(existing.cat)) db.categories.push(existing.cat);
                 updatedCount++;
             } else {
                 // Add new product
@@ -3934,10 +4064,11 @@ async function confirmImport() {
                 addedCount++;
             }
         } else if (type === 'customers') {
+            if (mapped.name === db.custs.find(c => sameStoredId(c.id, 1))?.name) { skippedCount++; return; }
             // Check for existing customer by phone or name
             const existing = mapped.phone ?
-                db.custs.find(c => c.phone === mapped.phone) :
-                db.custs.find(c => c.name === mapped.name);
+                db.custs.find(c => !sameStoredId(c.id, 1) && String(c.phone ?? '').trim() === mapped.phone) :
+                db.custs.find(c => !sameStoredId(c.id, 1) && c.name === mapped.name);
 
             if (existing) {
                 if (updateExisting) {
@@ -3950,7 +4081,7 @@ async function confirmImport() {
                         note: mapped.note || existing.note
                     });
                     updatedCount++;
-                } else if (skipExisting) {
+                } else {
                     skippedCount++;
                 }
             } else {
@@ -4016,7 +4147,7 @@ function renderPosCategoryFilter() {
 function renderCategories() {
     const div = $('cat-list-manage');
     if (div) {
-        div.innerHTML = db.categories.map(c => `<span class="cat-chip">${escapeHtml(c)} <span class="del-cat" data-icon-tooltip="Xóa danh mục" aria-label="Xóa danh mục" onclick="deleteCategory('${escapeJsString(c)}')">×</span></span>`).join('');
+        div.innerHTML = db.categories.map(c => `<span class="cat-chip">${escapeHtml(c)} <span class="del-cat" data-icon-tooltip="Xóa danh mục" aria-label="Xóa danh mục" onclick="deleteCategory(${escapeJsArgument(c)})">×</span></span>`).join('');
     }
     const filter = $('prod-filter-cat');
     if (filter) {
@@ -4180,7 +4311,7 @@ function toggleCustomerSort(key) {
 function renderCustTable() {
     if (!isViewActive('customers-view')) return;
     const search = ($('cust-search')?.value || '').toLowerCase();
-    const filtered = getSortedCustomers(db.custs.filter(c => c.name.toLowerCase().includes(search) || (c.phone || '').includes(search)));
+    const filtered = getSortedCustomers(db.custs.filter(c => c.name.toLowerCase().includes(search) || String(c.phone ?? '').includes(search)));
 
     if ($('cust-total')) $('cust-total').innerText = db.custs.length.toLocaleString('vi-VN');
     if ($('cust-vip')) $('cust-vip').innerText = db.custs.filter(c => c.group === 'vip').length.toLocaleString('vi-VN');
@@ -4192,8 +4323,8 @@ function renderCustTable() {
     updateCustomerSortUI();
 
     tbody.innerHTML = filtered.map(c => {
-        const groupBadge = { normal: '', silver: '🥈', gold: '🥇', vip: '👑' }[c.group || 'normal'];
-        const groupClass = { normal: 'badge-secondary', silver: 'badge-secondary', gold: 'badge-warning', vip: 'badge-primary' }[c.group || 'normal'];
+        const groupBadge = { normal: '', silver: '🥈', gold: '🥇', vip: '👑' }[c.group || 'normal'] || '';
+        const groupClass = { normal: 'badge-secondary', silver: 'badge-secondary', gold: 'badge-warning', vip: 'badge-primary' }[c.group || 'normal'] || '';
         const groupLabel = { normal: 'Thường', silver: 'Bạc', gold: 'Vàng', vip: 'VIP' }[c.group || 'normal'] || c.group || 'Thường';
         const customerIdJs = escapeJsArgument(c.id);
         const custTypeBadge = c.customerType === 'wholesale' ?
@@ -4393,6 +4524,7 @@ async function delCust(id) {
     if (deps.transient.length > 0) {
         msg = `Khách hàng đang liên kết với: ${deps.transient.join(', ')}.\nBạn vẫn muốn xóa?`;
     }
+    if (toFiniteNumber(c.debt) > 0) msg += `\nKhách còn nợ ${money(c.debt)}. Xác nhận xóa sẽ bỏ công nợ này.`;
     if (confirm(msg)) {
         const historyCommit = beginHistoryCommit();
         if (!historyCommit) return;
@@ -4487,12 +4619,7 @@ function handleCategoryChange() {
     isNavigatingProducts = false;
 
     // Clear barcode buffer to prevent accidental scans
-    if (typeof globalBarcodeBuffer !== 'undefined') {
-        globalBarcodeBuffer = '';
-    }
-    if (typeof globalBarcodeTimeout !== 'undefined' && globalBarcodeTimeout) {
-        clearTimeout(globalBarcodeTimeout);
-    }
+    cancelPosBarcode();
 
     renderPos();
 }
@@ -4522,7 +4649,7 @@ function renderPos() {
     const productsHtml = visibleList.map(p => {
         const productIdAttr = escapeAttr(String(p.id ?? ''));
         const productIdJs = escapeJsArgument(p.id);
-        const lowStock = db.settings.lowStock || 5;
+        const lowStock = db.settings.lowStock ?? 5;
         const isLow = p.stock <= lowStock && p.stock > 0;
         const isNegative = p.stock < 0;
         const isOutOfStock = p.stock === 0;
@@ -4755,9 +4882,12 @@ function handleSearchKey(e) {
 
         // Use consistent query - ALL cards
         const cards = Array.from(grid.querySelectorAll('.p-card'));
-        if (cards.length === 0) return;
+
 
         const v = $('pos-search').value.toLowerCase().trim();
+        const exact = posSelectedIndex < 0 && v ? db.products.find(product => String(product.code || '').toLowerCase() === v) : null;
+        if (exact) { handleMatchedPosBarcode(exact, exact.code); $('pos-search').select(); return; }
+        if (cards.length === 0) return;
 
         // PRIORITY 1: If user has keyboard selection, use that (don't override with barcode)
         if (posSelectedIndex >= 0 && posSelectedIndex < cards.length) {
@@ -4970,6 +5100,7 @@ function fitCartMoneyInputs(container) {
 
 let _lastCartHash = '';
 function renderCart() {
+    if (isReturnExchangeMode) { renderReturnExchangeView(); updateReturnExchangeFooter(); renderInvoiceTabs(); return; }
     const l = $('cart-list');
     if (!l) return;
     // Skip re-render if cart hasn't changed
@@ -5052,7 +5183,7 @@ function renderCart() {
                     onmouseout="if(document.activeElement!==this){this.style.borderColor='transparent';this.style.background='transparent'}">
                 <span style="font-size:12px">₫</span>
             </div>
-            <div style="margin-left:10px;cursor:pointer;color:var(--danger);font-size:18px" data-icon-tooltip="Xóa khỏi giỏ" aria-label="Xóa khỏi giỏ" onclick="modQty(${cartItemIdJs},-999)">✕</div>
+            <div style="margin-left:10px;cursor:pointer;color:var(--danger);font-size:18px" data-icon-tooltip="Xóa khỏi giỏ" aria-label="Xóa khỏi giỏ" onclick="removeCartItem(${cartItemIdJs})">✕</div>
         `;
         l.appendChild(d);
     });
@@ -5087,10 +5218,10 @@ function togglePaymentDetails() {
     setPaymentDetailsExpanded(!paymentDetailsExpanded);
 }
 
-function getCartSubtotalValue() {
-    return cart.reduce((sub, i) => {
+function getCartSubtotalValue(items = cart, customer = cust) {
+    return items.reduce((sub, i) => {
         const product = db.products.find(p => sameStoredId(p.id, i.id)) || i;
-        const effective = getEffectivePrice(product, i.qty, cust);
+        const effective = getEffectivePrice(product, i.qty, customer);
         const price = i.customPrice !== undefined ? i.customPrice : effective.price;
         const lineTotal = i.customLineTotal !== undefined ? i.customLineTotal : Math.round(price * i.qty);
         return sub + lineTotal;
@@ -5098,9 +5229,12 @@ function getCartSubtotalValue() {
 }
 
 function getCartDiscountAmount(subtotal) {
-    const discVal = parseInt(($('cart-discount')?.value || '0').replace(/\D/g, '')) || 0;
+    const field = $('cart-discount'), text = field?.value || '';
+    const input = parseNonNegativeMoneyInput(text || '0');
     const discType = $('discount-type')?.value || 'amount';
-    return discType === 'percent' ? Math.round(subtotal * discVal / 100) : discVal;
+    const value = Math.min(discType === 'percent' ? 100 : subtotal, Math.max(0, input ?? 0));
+    if (field && text !== '' && (input === null || input !== value)) field.value = value;
+    return discType === 'percent' ? Math.round(subtotal * value / 100) : value;
 }
 
 function getCartPointsUsage(totalBeforePoints) {
@@ -5138,10 +5272,10 @@ function getCartPointsUsage(totalBeforePoints) {
         return { pointsUsed: 0, pointsValue: 0, availablePoints, maxPoints };
     }
 
-    let pointsUsed = parseInt(inputEl?.value) || 0;
-    if (pointsUsed <= 0) pointsUsed = maxPoints;
+    const pointsText = String(inputEl?.value ?? '').trim();
+    let pointsUsed = parseInt(pointsText) || 0;
     pointsUsed = Math.max(0, Math.min(pointsUsed, maxPoints));
-    if (inputEl) inputEl.value = pointsUsed;
+    if (inputEl && pointsText !== '') inputEl.value = pointsUsed;
 
     return { pointsUsed, pointsValue: pointsUsed * pointsValue, availablePoints, maxPoints };
 }
@@ -5217,9 +5351,10 @@ function captureSaleFieldState() {
         const element = $(id);
         if (!element) return null;
         const props = {};
-        ['value', 'checked', 'disabled', 'max', 'innerText'].forEach(key => {
+        ['value', 'checked', 'disabled', 'max'].forEach(key => {
             if (key in element) props[key] = element[key];
         });
+        if (['cart-change', 'cart-points-available', 'pay-change'].includes(id)) props.innerText = element.innerText;
         if (element.style && 'display' in element.style) props.display = element.style.display;
         return { id, props };
     }).filter(Boolean);
@@ -5249,6 +5384,7 @@ function captureSaleMutationSnapshot() {
             cust: activeTab.cust ? { ...activeTab.cust } : null,
             discount: activeTab.discount,
             discountType: activeTab.discountType,
+            payment: activeTab.payment && { ...activeTab.payment },
             returnItems: activeTab.returnItems.map(item => ({ ...item })),
             exchangeItems: activeTab.exchangeItems.map(item => ({ ...item })),
             isReturnExchangeMode: activeTab.isReturnExchangeMode,
@@ -5447,7 +5583,7 @@ function rollbackHistoryMutation(snapshot) {
     });
     if ($('cart-cust')) $('cart-cust').value = snapshot.customerUi.cartCustomerValue;
     selectedInvoices.clear();
-    snapshot.selectedInvoices.forEach(id => selectedInvoices.add(id));
+    snapshot.selectedInvoices.forEach(id => selectedInvoices.add(String(id)));
 }
 
 function beginHistoryCommit() {
@@ -5501,9 +5637,9 @@ async function directCheckout() {
     if (cart.length === 0) return toast("Giỏ hàng trống!", "error", true, "pos.gio-hang-trong");
     const completedTabId = activeTabId;
     const sourceDraftId = invoiceTabs.find(tab => tab.id === completedTabId)?.draftId || null;
+    if (!validateCartItems()) return;
     const saleCommit = beginSaleCommit();
     if (!saleCommit) return;
-    if (!validateCartItems()) return;
     const method = $('cart-pay-method')?.value || 'CASH';
 
     // Calculate totals using existing logic
@@ -5523,7 +5659,7 @@ async function directCheckout() {
 
     let discVal = parseInt(($('cart-discount')?.value || '0').replace(/\D/g, '')) || 0;
     let discType = $('discount-type')?.value || 'amount';
-    let discount = discType === 'percent' ? Math.round(subtotal * discVal / 100) : discVal;
+    let discount = getCartDiscountAmount(subtotal);
     const totalBeforePoints = Math.max(0, subtotal - discount);
     const pointsInfo = getCartPointsUsage(totalBeforePoints);
     const totalBeforeRounding = Math.max(0, totalBeforePoints - pointsInfo.pointsValue);
@@ -5546,7 +5682,7 @@ async function directCheckout() {
         items: itemsWithPrices,
         subtotal, discount, pointsUsed: pointsInfo.pointsUsed, pointsValue: pointsInfo.pointsValue, total, given, change, method,
         note: window.orderNote || '',
-        staff: getStaffDisplayName(currUser),
+        staff: getStaffDisplayName(currUser), staffId: currUser?.id,
         saleType: saleType
     };
 
@@ -5618,7 +5754,11 @@ async function directCheckout() {
     }
 
     // Reset cart and payment fields for the single remaining tab.
-    cart = [];
+    cart = []; cust = db.custs.find(customer => sameStoredId(customer.id, 1)) || null;
+    if ($('cart-cust')) $('cart-cust').value = '';
+    if ($('discount-type')) $('discount-type').value = 'amount';
+    if ($('cart-use-points')) $('cart-use-points').checked = false;
+    if ($('cart-points-input')) $('cart-points-input').value = '';
     const completedTab = invoiceTabs.find(tab => tab.id === completedTabId);
     if (completedTab) {
         completedTab.draftId = null;
@@ -5637,6 +5777,34 @@ async function directCheckout() {
 
     } catch (error) { return reportDataMutationFailure(mutationToken, error); }
     finally { finishDataMutation(mutationToken); }
+}
+
+function removeCartItem(id) {
+    cart = cart.filter(item => !sameStoredId(item.id, id));
+    renderCart();
+    saveCurrentTabState();
+}
+
+function openOrderNoteModal() {
+    if (!isViewActive('pos-view')) return;
+    let modal = $('order-note-modal');
+    if (!modal) {
+        modal = document.createElement('div');
+        modal.id = 'order-note-modal'; modal.className = 'modal-overlay';
+        modal.innerHTML = `<div class="modal"><div class="modal-header">Ghi chú đơn hàng</div><div class="modal-body"><textarea id="pos-order-note" class="input" aria-label="Ghi chú đơn hàng"></textarea></div><div class="modal-footer"><button class="btn btn-secondary" onclick="closeModal('order-note-modal')">Hủy</button><button class="btn btn-success" onclick="saveOrderNote()">Lưu</button></div></div>`;
+        document.body.appendChild(modal);
+    }
+    $('pos-order-note').value = window.orderNote || '';
+    cancelPosBarcode();
+    modal.classList.add('active');
+    $('pos-order-note')?.focus();
+}
+
+function saveOrderNote() {
+    window.orderNote = $('pos-order-note')?.value || '';
+    saveCurrentTabState();
+    closeModal('order-note-modal');
+    toast('Đã thêm ghi chú.', 'success', true, 'pos.da-them-ghi-chu');
 }
 
 function modQty(id, d) {
@@ -5669,6 +5837,7 @@ function upQtyMan(id, val) {
     i.qty = q;
     // Clear customLineTotal when quantity changes - it's no longer accurate
     delete i.customLineTotal;
+    _lastCartHash = '';
     renderCart();
     saveCurrentTabState(); // Sync to active tab for multi-tab isolation
 }
@@ -5688,6 +5857,7 @@ function updateCartItemPrice(id, priceStr) {
         delete item.customLineTotal;
         toast('Đã khôi phục giá gốc', 'info', true, "pos.da-khoi-phuc-gia-goc");
     }
+    _lastCartHash = '';
     renderCart();
     saveCurrentTabState(); // Sync to active tab for multi-tab isolation
 }
@@ -5710,6 +5880,7 @@ function updateCartItemLineTotal(id, totalStr) {
         delete item.customLineTotal; // Reset custom line total
         toast('Đã khôi phục giá gốc', 'info', true, "pos.da-khoi-phuc-gia-goc");
     }
+    _lastCartHash = '';
     renderCart();
     saveCurrentTabState(); // Sync to active tab for multi-tab isolation
 }
@@ -5721,8 +5892,14 @@ function clearCart() {
         return;
     }
 
-    if (cart.length > 0) pushUndo(UNDO_ACTIONS.CLEAR_CART, cart);
+    saveCurrentTabState();
+    const sourceTab = invoiceTabs.find(tab => tab.id === activeTabId);
+    if (cart.length > 0) pushUndo(UNDO_ACTIONS.CLEAR_CART, { items: cart, tabId: activeTabId,
+        draftId: sourceTab?.draftId, savedFingerprint: sourceTab?.savedFingerprint, payment: sourceTab?.payment,
+        discount: sourceTab?.discount, discountType: sourceTab?.discountType, cust: sourceTab?.cust });
     cart = [];
+    window.orderNote = '';
+    if (sourceTab) { sourceTab.draftId = null; sourceTab.savedFingerprint = ''; }
     if ($('cart-discount')) $('cart-discount').value = 0;
     clearToastHistory(); // Reset toast deduplication
     saveCurrentTabState(); // Sync cart to tab state
@@ -5777,17 +5954,17 @@ function openPayment() {
 
     let discVal = parseInt(($('cart-discount')?.value || '0').replace(/\D/g, '')) || 0;
     let discType = $('discount-type')?.value || 'amount';
-    let disc = discType === 'percent' ? Math.round(sub * discVal / 100) : discVal;
+    let disc = getCartDiscountAmount(sub);
     let totalBeforeRounding = Math.max(0, sub - disc);
     let total = Math.round(totalBeforeRounding / 1000) * 1000;
 
-    if ($('pay-total-txt')) $('pay-total-txt').innerText = money(total);
+    if ($('pay-total-txt')) { $('pay-total-txt').innerText = money(total); $('pay-total-txt').dataset.beforeRounding = String(totalBeforeRounding); }
     if ($('pay-give')) $('pay-give').value = '';
     if ($('pay-change')) $('pay-change').innerText = '0 ₫';
     if ($('pay-cust-points')) $('pay-cust-points').innerText = toFiniteNumber(cust?.points).toLocaleString('vi-VN');
     if ($('use-points')) $('use-points').checked = false;
     if ($('points-input')) { $('points-input').value = ''; $('points-input').disabled = true; }
-    if ($('order-note')) $('order-note').value = '';
+    if ($('order-note')) $('order-note').value = window.orderNote || '';
 
     $('pay-modal').classList.add('active');
     setTimeout(() => $('pay-give')?.focus(), 100);
@@ -5804,7 +5981,19 @@ function togglePoints() {
 }
 
 // Format money input with thousand separators (dots)
-function formatMoneyInput(input) {
+function formatMoneyInput(input, { allowFraction = false } = {}) {
+    if (allowFraction) {
+        // Keep the decimal comma and trailing zeros; malformed input must remain rejectable.
+        const raw = input.value;
+        if (!/^\d[\d.]*(?:,\d*)?$/.test(raw)) return;
+        const [integer, fraction] = raw.split(',');
+        const digits = integer.replace(/\./g, '');
+        const formatted = digits.replace(/\B(?=(\d{3})+(?!\d))/g, '.') + (fraction !== undefined ? ',' + fraction : '');
+        const caret = input.selectionStart;
+        input.value = formatted;
+        if (caret !== null) input.setSelectionRange(caret + formatted.length - raw.length, caret + formatted.length - raw.length);
+        return;
+    }
     // Get cursor position
     const cursorPos = input.selectionStart;
     const oldLength = input.value.length;
@@ -5834,18 +6023,20 @@ function calcChange() {
     const changeEl = $('pay-change');
     if (!totalEl || !giveEl || !changeEl) return;
 
-    const total = parseInt(totalEl.innerText.replace(/\D/g, '')) || 0;
+    const stored = Number(totalEl.dataset.beforeRounding);
+    const total = Number.isFinite(stored) ? stored : parseInt(totalEl.innerText.replace(/\D/g, '')) || 0;
     const given = parseInt((giveEl.value || '0').replace(/\D/g, '')) || 0;
     let points = 0;
-    if ($('use-points')?.checked && $('points-input')) {
-        points = Math.min(parseInt($('points-input').value) || 0, cust?.points || 0);
+    if (db.settings.pointsEnabled !== false && cust?.id != null && !sameStoredId(cust.id, 1) && $('use-points')?.checked && $('points-input')) {
+        points = Math.max(0, Math.min(parseInt($('points-input').value) || 0, cust?.points || 0));
         // Cap points so their VND value doesn't exceed total
         const pv = db.settings.pointsValue || 1000;
         const maxPointsByTotal = Math.floor(total / pv);
         points = Math.min(points, Math.max(0, maxPointsByTotal));
     }
     const pointsValue = points * (db.settings.pointsValue || 1000);
-    changeEl.innerText = money(Math.max(0, given - Math.max(0, total - pointsValue)));
+    const payable = Math.round(Math.max(0, total - pointsValue) / 1000) * 1000;
+    changeEl.innerText = money(Math.max(0, given - payable));
 }
 
 function validateCartItems() {
@@ -5866,12 +6057,13 @@ async function finishOrder() {
     if (!mutationToken) return false;
     try {
 
+    if (!validateCartItems()) return;
+    if (!cart.length) return toast("Giỏ hàng trống!", "error", true, "pos.gio-hang-trong");
+    if (!syncCustomerFromInput(false)) return false;
     const saleCommit = beginSaleCommit();
     if (!saleCommit) return;
-    if (!validateCartItems()) return;
     const completedTabId = activeTabId;
     const sourceDraftId = invoiceTabs.find(tab => tab.id === completedTabId)?.draftId || null;
-    if (!syncCustomerFromInput(false)) return false;
     const method = $('pay-method')?.value || 'CASH';
 
     // Calculate subtotal using effective prices
@@ -5891,10 +6083,10 @@ async function finishOrder() {
 
     let discVal = parseInt(($('cart-discount')?.value || '0').replace(/\D/g, '')) || 0;
     let discType = $('discount-type')?.value || 'amount';
-    let discount = discType === 'percent' ? Math.round(subtotal * discVal / 100) : discVal;
+    let discount = getCartDiscountAmount(subtotal);
     let pointsUsed = 0;
-    if ($('use-points')?.checked && $('points-input')) {
-        pointsUsed = Math.min(parseInt($('points-input').value) || 0, cust?.points || 0);
+    if (db.settings.pointsEnabled !== false && cust?.id != null && !sameStoredId(cust.id, 1) && $('use-points')?.checked && $('points-input')) {
+        pointsUsed = Math.max(0, Math.min(parseInt($('points-input').value) || 0, cust?.points || 0));
         // Cap points so their VND value doesn't exceed (subtotal - discount)
         const pv = db.settings.pointsValue || 1000;
         const maxPointsByTotal = Math.floor(Math.max(0, subtotal - discount) / pv);
@@ -5922,7 +6114,7 @@ async function finishOrder() {
         items: itemsWithPrices,
         subtotal, discount, pointsUsed, pointsValue, total, given, change, method,
         note: $('order-note')?.value || '',
-        staff: getStaffDisplayName(currUser),
+        staff: getStaffDisplayName(currUser), staffId: currUser?.id,
         saleType: saleType
     };
 
@@ -5990,7 +6182,14 @@ async function finishOrder() {
         return;
     }
 
-    cart = [];
+    cart = []; cust = db.custs.find(customer => sameStoredId(customer.id, 1)) || null;
+    if ($('cart-cust')) $('cart-cust').value = '';
+    if ($('cart-discount')) $('cart-discount').value = '0';
+    if ($('discount-type')) $('discount-type').value = 'amount';
+    if ($('cart-use-points')) $('cart-use-points').checked = false;
+    if ($('cart-points-input')) $('cart-points-input').value = '';
+    if ($('cart-customer-give')) $('cart-customer-give').value = '';
+    window.orderNote = '';
     const completedTab = invoiceTabs.find(tab => tab.id === completedTabId);
     if (completedTab) {
         completedTab.draftId = null;
@@ -6013,8 +6212,39 @@ async function finishOrder() {
     finally { finishDataMutation(mutationToken); }
 }
 
+async function printPreviewDocument(frame, kind, paper) {
+    if (!frame?.contentWindow) return false;
+    if (!desktop?.printers?.print) { frame.contentWindow.print(); return true; }
+    const document = frame.contentDocument;
+    if (!document || frame.dataset?.printing === 'true') return false;
+    if (frame.dataset) frame.dataset.printing = 'true';
+    const button = document.getElementById('print-btn'); if (button) button.disabled = true;
+    try {
+        const root = document.documentElement.cloneNode(true);
+        root.querySelectorAll('script,.preview-controls,.icon-tooltip').forEach(node => node.remove());
+        root.querySelectorAll('*').forEach(node => [...node.attributes].forEach(attribute => { if (/^on/i.test(attribute.name)) node.removeAttribute(attribute.name); }));
+        const size = kind === 'receipt' ? (paper === 'a4' ? 'a4' : { widthMm: paper === '58' ? 58 : 80 }) : paper;
+        const printer = kind === 'label' ? getLabelPrinter()?.name || db.settings.printer || '' : db.settings.printer || '';
+        const result = await desktop.printers.print({ kind, html: '<!doctype html>' + root.outerHTML, paper: size, printer, silent: db.settings.silent === true });
+        if (!result?.ok && !result?.canceled) toast('Không thể gửi tài liệu tới máy in.', 'error', true, 'system.loi');
+        return result?.ok === true;
+    } catch (error) { toast('Không thể gửi tài liệu tới máy in.', 'error', true, 'system.loi'); return false; }
+    finally { if (frame.dataset) delete frame.dataset.printing; if (button) button.disabled = false; }
+}
+
+function getLabelPrintLayout(size, individual = false) {
+    try { return NTKIOTDataModel.labelLayout({ paperWidth: db.settings.labelPaper ?? 110, columns: db.settings.labelColumns ?? 3,
+        size: size || db.settings.labelSize || '35x22', gap: db.settings.labelGap ?? 2, individual }); }
+    catch (error) { toast(error.message, 'warning', true, 'system.loi'); return null; }
+}
+
+function normalizedLabelQty(value) { return Math.max(0, Math.min(100, Math.trunc(Number(value)) || 0)); }
+
 function printInv(inv) {
     if (!inv) return toast("Không tìm thấy hóa đơn!", "error", true, "system.khong-tim-thay-hoa-don");
+    const paper = ['58','80','a4'].includes(db.settings.paper) ? db.settings.paper : '80';
+    const receiptWidthMM = paper === '58' ? 52 : paper === 'a4' ? 190 : 72;
+    const storedCustomer = inv.customer || db.custs.find(customer => sameStoredId(customer.id, inv.custId)) || {};
     const items = getInvoiceItems(inv);
 
     const s = db.settings;
@@ -6087,13 +6317,13 @@ function printInv(inv) {
 
         /* Page settings for thermal printers - use large fixed height to prevent page breaks */
         @page {
-            size: 72mm 297mm;
+            size: ${paper === 'a4' ? 'A4' : paper + 'mm auto'};
             margin: 0;
         }
 
         html, body {
-            width: 72mm;
-            max-width: 72mm;
+            width: ${receiptWidthMM}mm;
+            max-width: ${receiptWidthMM}mm;
             font-family: 'Arial', 'Helvetica', sans-serif;
             font-size: 12px;
             line-height: 1.3;
@@ -6173,12 +6403,12 @@ function printInv(inv) {
         /* Print-specific styles */
         @media print {
             @page {
-                size: 72mm 297mm;
+                size: ${paper === 'a4' ? 'A4' : paper + 'mm auto'};
                 margin: 0;
             }
             html, body {
-                width: 72mm !important;
-                max-width: 72mm !important;
+                width: ${receiptWidthMM}mm !important;
+                max-width: ${receiptWidthMM}mm !important;
                 height: auto !important;
                 overflow: visible !important;
             }
@@ -6203,10 +6433,10 @@ function printInv(inv) {
         <div class="center" style="font-size:11px; margin-bottom:6px;">HD${invoiceDisplayId}</div>
         <div style="font-size:11px; line-height:1.5;">
             <div><b>Khách hàng:</b> ${safeCustomer}</div>
-            <div><b>Địa chỉ:</b> </div>
+            <div><b>Địa chỉ:</b> ${escapeHtml(storedCustomer.addr || '')}</div>
             <div><b>Khu vực:</b> </div>
             <div><b>Thời gian giao hàng:</b> </div>
-            <div><b>Điện thoại:</b> </div>
+            <div><b>Điện thoại:</b> ${escapeHtml(storedCustomer.phone || '')}</div>
         </div>
         <div style="font-size:11px; padding:6px 0;"><b>Người bán:</b> ${safeStaff}</div>
         <div class="line"></div>
@@ -6215,6 +6445,10 @@ function printInv(inv) {
         <div style="text-align:right; font-size:11px; line-height:1.6;">
             <div><span>Tổng tiền hàng:</span> <span style="min-width:80px; display:inline-block;">${money(inv.subtotal)}</span></div>
             <div><span>Chiết khấu:</span> <span style="min-width:80px; display:inline-block;">${inv.discount > 0 ? money(inv.discount) : '0'}</span></div>
+            ${toFiniteNumber(inv.pointsValue) > 0 ? `<div>Điểm sử dụng: ${money(inv.pointsValue)}</div>` : ''}
+            <div>Thanh toán: ${escapeHtml(inv.method || '')}</div>
+            <div>Khách đưa: ${money(inv.given)} · Tiền thừa: ${money(inv.change)}</div>
+            ${inv.note ? `<div>Ghi chú: ${escapeHtml(inv.note)}</div>` : ''}
             <div style="font-weight:bold;"><span>Tổng cộng:</span> <span style="min-width:80px; display:inline-block;">${moneyRounded(inv.total)}</span></div>
         </div>
         ${qrHtml}
@@ -6254,13 +6488,13 @@ function printInv(inv) {
 
         /* Page settings for thermal printers - use large fixed height to prevent page breaks */
         @page {
-            size: 72mm 297mm;
+            size: ${paper === 'a4' ? 'A4' : paper + 'mm auto'};
             margin: 0;
         }
 
         html, body {
-            width: 72mm;
-            max-width: 72mm;
+            width: ${receiptWidthMM}mm;
+            max-width: ${receiptWidthMM}mm;
             font-family: 'Arial', 'Helvetica', sans-serif;
             font-size: 12px;
             line-height: 1.3;
@@ -6365,12 +6599,12 @@ function printInv(inv) {
         @media print {
             .preview-controls { display: none !important; }
             @page {
-                size: 72mm 297mm;
+                size: ${paper === 'a4' ? 'A4' : paper + 'mm auto'};
                 margin: 0;
             }
             html, body {
-                width: 72mm !important;
-                max-width: 72mm !important;
+                width: ${receiptWidthMM}mm !important;
+                max-width: ${receiptWidthMM}mm !important;
                 height: auto !important;
                 overflow: visible !important;
             }
@@ -6395,7 +6629,7 @@ function printInv(inv) {
             .receipt { 
                 background: white; 
                 padding: 15px;
-                width: 72mm;
+                width: ${receiptWidthMM}mm;
                 box-shadow: 0 2px 10px rgba(0,0,0,0.1);
                 border-radius: 4px;
             }
@@ -6420,10 +6654,10 @@ function printInv(inv) {
         <div class="center" style="font-size:11px; margin-bottom:6px;">HD${invoiceDisplayId}</div>
         <div style="font-size:11px; line-height:1.5;">
             <div><b>Khách hàng:</b> ${safeCustomer}</div>
-            <div><b>Địa chỉ:</b> </div>
+            <div><b>Địa chỉ:</b> ${escapeHtml(storedCustomer.addr || '')}</div>
             <div><b>Khu vực:</b> </div>
             <div><b>Thời gian giao hàng:</b> </div>
-            <div><b>Điện thoại:</b> </div>
+            <div><b>Điện thoại:</b> ${escapeHtml(storedCustomer.phone || '')}</div>
         </div>
         <div style="font-size:11px; padding:6px 0;"><b>Người bán:</b> ${safeStaff}</div>
         <div class="line"></div>
@@ -6432,6 +6666,10 @@ function printInv(inv) {
         <div style="text-align:right; font-size:11px; line-height:1.6;">
             <div><span>Tổng tiền hàng:</span> <span style="min-width:80px; display:inline-block;">${money(inv.subtotal)}</span></div>
             <div><span>Chiết khấu:</span> <span style="min-width:80px; display:inline-block;">${inv.discount > 0 ? money(inv.discount) : '0'}</span></div>
+            ${toFiniteNumber(inv.pointsValue) > 0 ? `<div>Điểm sử dụng: ${money(inv.pointsValue)}</div>` : ''}
+            <div>Thanh toán: ${escapeHtml(inv.method || '')}</div>
+            <div>Khách đưa: ${money(inv.given)} · Tiền thừa: ${money(inv.change)}</div>
+            ${inv.note ? `<div>Ghi chú: ${escapeHtml(inv.note)}</div>` : ''}
             <div style="font-weight:bold;"><span>Tổng cộng:</span> <span style="min-width:80px; display:inline-block;">${moneyRounded(inv.total)}</span></div>
         </div>
         ${qrHtml}
@@ -6457,7 +6695,7 @@ function printInv(inv) {
 
         if (printBtn) {
             printBtn.onclick = function () {
-                printIframe.contentWindow.print();
+                void printPreviewDocument(printIframe, 'receipt', paper);
             };
         }
         if (closeBtn) {
@@ -6489,7 +6727,7 @@ function parseProductFilterNumber(value) {
 
 function getProductStockStatus(p) {
     const stock = parseFloat(p.stock) || 0;
-    const lowStock = db.settings.lowStock || 5;
+    const lowStock = db.settings.lowStock ?? 5;
     if (stock <= 0) return 'out';
     if (stock <= lowStock) return 'low';
     return 'in';
@@ -6531,7 +6769,7 @@ function getProductFilterOptions(source) {
 }
 
 function applyProductFilters(products, options = {}) {
-    const lowStock = db.settings.lowStock || 5;
+    const lowStock = db.settings.lowStock ?? 5;
     const keywords = String(options.search || '').toLowerCase().split(/\s+/).filter(Boolean);
     let min = options.priceMin;
     let max = options.priceMax;
@@ -6957,8 +7195,9 @@ async function saveProd() {
         img: $('p-img-data').value,
         unit: $('p-unit')?.value || '',
         wholesalePrice: parseInt(($('p-wholesale-price')?.value || '0').replace(/\D/g, '')) || 0,
-        minWholesaleQty: parseInt($('p-min-wholesale')?.value) || 10
+        minWholesaleQty: Number($('p-min-wholesale')?.value || 10)
     };
+    if (!Number.isInteger(p.minWholesaleQty) || p.minWholesaleQty <= 0) return toast('Số lượng tối thiểu bán sỉ phải là số nguyên dương.', 'error', true, 'system.loi');
     if (!p.name || !p.price) {
         toast("Nhập tên và giá!", "error", true, "inventory.nhap-ten-va-gia");
         return false;
@@ -6976,9 +7215,9 @@ async function saveProd() {
     }
 
     // Check for duplicate product name (only when adding new product)
-    if (!id) {
+    {
         const duplicateName = db.products.find(x =>
-            typeof x.name === 'string' && x.name.toLowerCase().trim() === p.name.toLowerCase().trim()
+            !sameStoredId(x.id, p.id) && typeof x.name === 'string' && x.name.toLowerCase().trim() === p.name.toLowerCase().trim()
         );
         if (duplicateName) {
             toast(`Sản phẩm "${p.name}" đã tồn tại trong kho!`, "error", true, "inventory.san-pham-da-ton-tai-trong-kho");
@@ -6991,6 +7230,8 @@ async function saveProd() {
         toast("Không tìm thấy sản phẩm!", "error", true, "system.khong-tim-thay-san-pham");
         return false;
     }
+
+    if (!id && !p.code) { p.code = generateEAN13(); $('p-code').value = p.code; }
 
     const inventoryCommit = beginInventoryCommit();
     if (!inventoryCommit) return false;
@@ -7219,7 +7460,7 @@ function updateBulkDeleteUI(type) {
 function renderInventory() {
     if (!isViewActive('products-view') || (typeof currentProductsTab !== 'undefined' && currentProductsTab !== 'inventory')) return;
     const totalValue = db.products.reduce((a, p) => a + (p.cost || 0) * p.stock, 0);
-    const lowStock = db.settings.lowStock || 5;
+    const lowStock = db.settings.lowStock ?? 5;
 
     setStatMoney($('inv-total-value'), totalValue);
     if ($('inv-total-products')) $('inv-total-products').innerText = db.products.length.toLocaleString('vi-VN');
@@ -7365,8 +7606,19 @@ function onInventoryStockHistorySearchChanged() {
     renderInventoryStockHistory();
 }
 
+function pruneStockSelection(view, records) {
+    const ids = new Set(records.map(record => String(record.id)));
+    if (stockSelectionView && stockSelectionView !== view) selectedStockEntries.clear();
+    for (const id of selectedStockEntries) if (!ids.has(String(id))) selectedStockEntries.delete(id);
+    stockSelectionView = view;
+}
+
 function isStockEntrySelected(id) {
     return [...selectedStockEntries].some(selectedId => sameStoredId(selectedId, id));
+}
+
+function stockHistoryLookup(map, key, fallback) {
+    return Object.hasOwn(map, key) ? map[key] : fallback;
 }
 
 function getStockHistoryDisplayNote(entry) {
@@ -7381,11 +7633,15 @@ function getStockHistoryDisplayNote(entry) {
         adjustment: 'Điều chỉnh kho',
         invoice_edit: 'Sửa hóa đơn'
     };
-    if (systemNotes[entry?.source]) return systemNotes[entry.source];
+    if (Object.hasOwn(systemNotes, entry?.source)) return systemNotes[entry.source];
 
     const note = String(entry?.note || '').trim();
     if (note) return note;
-    return { in: 'Nhập kho', out: 'Xuất kho', adjust: 'Điều chỉnh kho' }[entry?.type] || '-';
+    return stockHistoryLookup({ in: 'Nhập kho', out: 'Xuất kho', adjust: 'Điều chỉnh kho' }, entry?.type, '-');
+}
+
+function isStockHistoryOut(entry) {
+    return entry?.type === 'out' || (entry?.type === 'adjust' && (isFiniteStoredLineNumber(entry.diff) ? Number(entry.diff) : toFiniteNumber(entry.newStock) - toFiniteNumber(entry.oldStock)) < 0);
 }
 
 function getStockHistoryDisplayDate(value) {
@@ -7393,19 +7649,19 @@ function getStockHistoryDisplayDate(value) {
     return Number.isNaN(date.getTime()) ? '-' : date.toLocaleDateString('vi-VN');
 }
 
-function renderStockHistoryRows(list, canManage, limit = 50) {
+function renderStockHistoryRows(list, canManage, limit = 50, selectable = true) {
     return list.slice(0, limit).map(h => {
-        const typeLabel = { in: '📥 Nhập', out: '📤 Xuất', adjust: '🔧 Điều chỉnh' }[h.type] || h.type;
-        const typeClass = { in: 'badge-success', out: 'badge-warning', adjust: 'badge-secondary' }[h.type] || '';
+        const typeLabel = stockHistoryLookup({ in: '📥 Nhập', out: '📤 Xuất', adjust: '🔧 Điều chỉnh' }, h.type, h.type);
+        const typeClass = stockHistoryLookup({ in: 'badge-success', out: 'badge-warning', adjust: 'badge-secondary' }, h.type, '');
         const stockIdAttr = escapeAttr(String(h.id ?? ''));
         const stockIdJs = escapeJsArgument(h.id);
         const checked = isStockEntrySelected(h.id) ? ' checked' : '';
         return `<tr>
-            <td class="stock-history-select">${canManage ? `<input type="checkbox" data-id="${stockIdAttr}" onchange="toggleStockEntrySelect(${stockIdJs})" style="width:18px;height:18px;cursor:pointer;"${checked}>` : ''}</td>
+            ${selectable ? `<td class="stock-history-select">${canManage ? `<input type="checkbox" data-id="${stockIdAttr}" onchange="toggleStockEntrySelect(${stockIdJs})" style="width:18px;height:18px;cursor:pointer;"${checked}>` : ''}</td>` : ''}
             <td class="stock-history-date">${getStockHistoryDisplayDate(h.date)}</td>
-            <td class="stock-history-type"><span class="badge ${typeClass}">${typeLabel}</span></td>
+            <td class="stock-history-type"><span class="badge ${typeClass}">${escapeHtml(typeLabel)}</span></td>
             <td class="stock-history-product">${escapeHtml(h.productName)}</td>
-            <td class="stock-history-quantity" style="font-weight:600">${h.type === 'out' ? '-' : '+'}${formatQty(h.qty)}</td>
+            <td class="stock-history-quantity" style="font-weight:600">${isStockHistoryOut(h) ? '-' : '+'}${formatQty(h.qty)}</td>
             <td class="money-cell stock-history-money">${toFiniteNumber(h.price) ? money(toFiniteNumber(h.price)) : '-'}</td>
             <td class="money-cell stock-history-money">${toFiniteNumber(h.total) ? money(toFiniteNumber(h.total)) : '-'}</td>
             <td class="stock-history-note">${escapeHtml(getStockHistoryDisplayNote(h))}</td>
@@ -7415,7 +7671,7 @@ function renderStockHistoryRows(list, canManage, limit = 50) {
                 ${canManage ? `<button class="btn btn-sm btn-danger" onclick="deleteStockEntry(${stockIdJs})" data-icon-tooltip="Xóa lịch sử" aria-label="Xóa lịch sử">🗑️</button>` : ''}
             </td>
         </tr>`;
-    }).join('') || '<tr><td colspan="10" class="text-center" style="padding:30px;color:var(--text-muted)">Chưa có lịch sử</td></tr>';
+    }).join('') || `<tr><td colspan="${selectable ? 10 : 9}" class="text-center" style="padding:30px;color:var(--text-muted)">Chưa có lịch sử</td></tr>`;
 }
 
 function renderStockHistory() {
@@ -7424,6 +7680,7 @@ function renderStockHistory() {
     const mgmtTbody = $('mgmt-stock-history-body');
     if (!mgmtTbody) return;
     const list = getFilteredSortedStockHistory('management');
+    pruneStockSelection('management', list.slice(0, managementStockHistoryLimit));
     mgmtTbody.innerHTML = renderStockHistoryRows(list, canManage, managementStockHistoryLimit);
     if (typeof NTKIOTResponsiveTables !== 'undefined') NTKIOTResponsiveTables.refresh('mgmt-stock-history-body');
     const countEl = $('mgmt-stock-history-count');
@@ -7447,7 +7704,9 @@ function renderInventoryStockHistory() {
     const canManage = isAuthenticated && ['admin', 'manager'].includes(currUser?.role);
     const invTbody = $('inv-stock-history-body');
     if (!invTbody) return;
-    invTbody.innerHTML = renderStockHistoryRows(getFilteredSortedStockHistory('inventory'), canManage);
+    const list = getFilteredSortedStockHistory('inventory');
+    pruneStockSelection('inventory', list.slice(0, 50));
+    invTbody.innerHTML = renderStockHistoryRows(list, canManage, 50, false);
     if (typeof NTKIOTResponsiveTables !== 'undefined') NTKIOTResponsiveTables.refresh('inv-stock-history-body');
     updateStockHistorySortUI('inventory');
     updateBulkDeleteUI('stockHistory');
@@ -7695,10 +7954,10 @@ function restoreCustomerPointsAfterUndoReturn(returnRecord) {
 }
 
 function toggleInvoiceSelect(id) {
-    if (selectedInvoices.has(id)) {
-        selectedInvoices.delete(id);
+    if (selectedInvoices.has(String(id))) {
+        selectedInvoices.delete(String(id));
     } else {
-        selectedInvoices.add(id);
+        selectedInvoices.add(String(id));
     }
     updateBulkDeleteUI('invoices');
 }
@@ -7710,10 +7969,10 @@ function toggleAllInvoices(checkbox) {
     checkboxes.forEach(cb => {
         const id = cb.dataset.id;
         if (checkbox.checked) {
-            selectedInvoices.add(id);
+            selectedInvoices.add(String(id));
             cb.checked = true;
         } else {
-            selectedInvoices.delete(id);
+            selectedInvoices.delete(String(id));
             cb.checked = false;
         }
     });
@@ -7721,8 +7980,8 @@ function toggleAllInvoices(checkbox) {
 }
 
 function toggleReturnSelect(id) {
-    if (selectedReturns.has(id)) selectedReturns.delete(id);
-    else selectedReturns.add(id);
+    if (selectedReturns.has(String(id))) selectedReturns.delete(String(id));
+    else selectedReturns.add(String(id));
     updateBulkDeleteUI('returns');
 }
 
@@ -7731,8 +7990,8 @@ function toggleAllReturns(checkbox) {
     if (!tbody) return;
     tbody.querySelectorAll('input[type="checkbox"]').forEach(cb => {
         const id = cb.dataset.id;
-        if (checkbox.checked) selectedReturns.add(id);
-        else selectedReturns.delete(id);
+        if (checkbox.checked) selectedReturns.add(String(id));
+        else selectedReturns.delete(String(id));
         cb.checked = checkbox.checked;
     });
     updateBulkDeleteUI('returns');
@@ -7972,6 +8231,13 @@ async function confirmBulkDeleteStockEntries() {
     try {
 
     if (!canMutateManagement()) return;
+    const selectionView = stockSelectionView || 'management';
+    const selectionLimit = selectionView === 'management' ? managementStockHistoryLimit : 50;
+    const eligible = new Set(getFilteredSortedStockHistory(selectionView).slice(0, selectionLimit).map(entry => String(entry.id)));
+    if (!selectedStockEntries.size || [...selectedStockEntries].some(id => !eligible.has(String(id)))) {
+        selectedStockEntries.clear(); updateBulkDeleteUI('stockHistory');
+        return toast('Lựa chọn đã thay đổi theo bộ lọc. Vui lòng chọn lại lịch sử đang hiển thị.', 'warning', true, 'system.loi');
+    }
     const linkedEntries = getSelectedLinkedStockEntries();
     if (linkedEntries.length > 0) {
         return toast(`Có ${linkedEntries.length} lịch sử liên kết với chứng từ gốc, không thể xóa trực tiếp.`, "warning", true, "inventory.co-lich-su-lien-ket-voi-chung-tu-goc-khong");
@@ -8099,7 +8365,7 @@ function selectStockInProduct(productId) {
     $('si-product').value = productId;
     $('si-product-search').value = p.name;
     $('si-product-list').style.display = 'none';
-    $('si-price').value = p.cost || '';
+    $('si-price').value = toFiniteNumber(p.cost).toLocaleString('vi-VN', { maximumFractionDigits: 20 });
     updateStockPrice();
 }
 
@@ -8108,7 +8374,7 @@ function updateStockPrice() {
     if (productId) {
         const p = db.products.find(x => sameStoredId(x.id, productId));
         if (p && !$('si-price').value) {
-            $('si-price').value = p.cost || '';
+            $('si-price').value = toFiniteNumber(p.cost).toLocaleString('vi-VN', { maximumFractionDigits: 20 });
         }
     }
     updateStockTotal();
@@ -8116,8 +8382,8 @@ function updateStockPrice() {
 
 function updateStockTotal() {
     const qty = parseFloat($('si-qty').value) || 0;
-    const price = parseInt(($('si-price').value || '0').replace(/\D/g, '')) || 0;
-    if ($('si-total')) $('si-total').value = money(qty * price);
+    const price = parseNonNegativeMoneyInput(($('si-price').value || '').trim() || '0');
+    if ($('si-total')) $('si-total').value = price === null ? '' : money(qty * price);
 }
 
 async function saveStockIn() {
@@ -8128,10 +8394,11 @@ async function saveStockIn() {
     if (!canMutateManagement()) return;
 
     const productId = $('si-product').value;
-    const qty = parseFloat($('si-qty').value) || 0;
-    const price = parseInt(($('si-price').value || '0').replace(/\D/g, '')) || 0;
+    const qty = Number($('si-qty').value);
+    const price = parseNonNegativeMoneyInput(($('si-price').value || '').trim() || '0');
 
-    if (!productId || qty <= 0) return toast("Nhập số lượng!", "error", true, "inventory.nhap-so-luong");
+    if (!productId || !Number.isFinite(qty) || qty <= 0) return toast("Nhập số lượng!", "error", true, "inventory.nhap-so-luong");
+    if (price === null) return toast("Giá nhập không hợp lệ!", "error", true, "system.loi");
 
     const p = db.products.find(x => sameStoredId(x.id, productId));
     if (!p) return toast("Không tìm thấy sản phẩm!", "error", true, "system.khong-tim-thay-san-pham");
@@ -8428,12 +8695,15 @@ async function saveInventoryCheck() {
     try {
 
     if (!canMutateManagement()) return;
-    if (Object.values(inventoryCheckData).some(data => parseNonNegativeStock(data?.actualStock) === null)) {
+    if (Object.entries(inventoryCheckData).some(([id, data]) => {
+        const product = db.products.find(p => sameStoredId(p.id, id));
+        return !product || !isFiniteStoredLineNumber(data?.actualStock) || (Number(data.actualStock) !== Number(product.stock) && parseNonNegativeStock(data.actualStock) === null);
+    })) {
         return toast("Tồn thực tế phải là số không âm!", "error", true, "inventory.ton-thuc-te-phai-la-so-khong-am");
     }
     const adjustments = Object.entries(inventoryCheckData)
-        .filter(([id, data]) => data.diff !== 0)
-        .map(([id, data]) => ({ id, ...data }));
+        .map(([id, data]) => { const product = db.products.find(p => sameStoredId(p.id, id)); return { id, ...data, diff: Number(data.actualStock) - toFiniteNumber(product?.stock) }; })
+        .filter(data => data.diff !== 0);
 
     if (adjustments.length === 0) {
         toast("Không có sản phẩm nào cần điều chỉnh!", "warning", true, "inventory.khong-co-san-pham-nao-can-dieu-chinh");
@@ -8636,6 +8906,7 @@ async function saveSupplier() {
     const id = $('sup-id').value;
     const suppliers = db.suppliers || [];
     const currentSupplier = id ? suppliers.find(supplier => sameStoredId(supplier.id, id)) : null;
+    if (id && !currentSupplier) return toast('Không tìm thấy nhà cung cấp.', 'error', true, 'system.loi');
     const normalizedName = normalizeSupplierName(name);
     const duplicate = suppliers.find(supplier =>
         !sameStoredId(supplier.id, id) && normalizeSupplierName(supplier.name) === normalizedName
@@ -8714,7 +8985,7 @@ function getReturnItemTotal(item) {
 }
 
 function getReturnDisplayTotals(returnRecord = {}) {
-    const finiteNumber = value => Number.isFinite(Number(value)) ? Number(value) : null;
+    const finiteNumber = value => isFiniteStoredLineNumber(value) ? Number(value) : null;
     const sumItems = items => items.reduce((sum, item) => sum + getReturnItemTotal(item), 0);
     const returnItems = Array.isArray(returnRecord.returnItems)
         ? returnRecord.returnItems
@@ -8896,7 +9167,7 @@ function updateQuickReturnUI(isReturnMode) {
         if (paymentBtn) {
             paymentBtn.onclick = processQuickReturn;
             const payKey = db.settings?.shortcuts?.pay || 'F4';
-            paymentBtn.innerHTML = `🔄 Xác nhận trả (${payKey})`;
+            paymentBtn.innerHTML = `🔄 Xác nhận trả (${escapeHtml(payKey)})`;
             paymentBtn.style.background = 'var(--warning)';
         }
         if (cartHeader) {
@@ -8912,7 +9183,7 @@ function updateQuickReturnUI(isReturnMode) {
         if (paymentBtn) {
             paymentBtn.onclick = directCheckout;
             const payKey2 = db.settings?.shortcuts?.pay || 'F4';
-            paymentBtn.innerHTML = `✅ Thanh toán (${payKey2})`;
+            paymentBtn.innerHTML = `✅ Thanh toán (${escapeHtml(payKey2)})`;
             paymentBtn.style.background = '';
         }
         if (cartHeader) {
@@ -9076,7 +9347,7 @@ async function checkoutReturn() {
         exchangeTotal: exchangeTotal,
         difference: difference,
         note: '',
-        staff: currUser?.name || 'Admin'
+        staff: currUser?.name || 'Admin', staffId: currUser?.id
     };
     const returnCommit = beginReturnCommit();
     if (!returnCommit) return;
@@ -9496,7 +9767,7 @@ async function checkoutReturnExchange() {
         exchangeTotal: exchangeSum,
         difference: difference,
         note: '',
-        staff: currUser?.name || 'Admin'
+        staff: currUser?.name || 'Admin', staffId: currUser?.id
     };
     const returnCommit = beginReturnCommit();
     if (!returnCommit) return;
@@ -9593,10 +9864,13 @@ async function checkoutReturnExchange() {
 // ========== QUICK RETURN/EXCHANGE MODAL (KiotViet Style) ==========
 let qrReturnItems = [];   // Items to return
 let qrExchangeItems = []; // Items to exchange/buy
+let qrCustomer = null;
 let qrAddMode = 'return'; // 'return' or 'exchange' - which list to add to
 
 // Open Quick Return Exchange Modal
 function openQuickReturnExchangeModal() {
+    qrCustomer = cust?.id != null ? { id: cust.id, name: cust.name } : { id: 1, name: 'Khách lẻ' };
+    if ($('qr-customer-display')) $('qr-customer-display').textContent = 'Khách hàng: ' + qrCustomer.name;
     qrReturnItems = [];
     qrExchangeItems = [];
     qrAddMode = 'return';
@@ -9692,6 +9966,7 @@ function handleQuickReturnSearchKey(e) {
     if (e.key === 'Enter') {
         e.preventDefault();
         const searchVal = ($('qr-search')?.value || '').trim();
+        if (!searchVal) return;
 
         // Try exact barcode match first
         const exactMatch = db.products.find(p =>
@@ -9897,6 +10172,7 @@ async function processQuickReturnExchange() {
     const mutationToken = beginDataMutation('processQuickReturnExchange');
     if (!mutationToken) return false;
     try {
+    const cust = db.custs.find(customer => sameStoredId(customer.id, qrCustomer?.id ?? 1)) || null;
 
     if (qrReturnItems.length === 0) {
         return toast('Chưa có sản phẩm nào để trả!', 'error', true, "returns.chua-co-san-pham-nao-de-tra");
@@ -9927,7 +10203,7 @@ async function processQuickReturnExchange() {
         refundAmount: returnTotal,
         reason: qrExchangeItems.length > 0 ? 'exchange' : 'quick_return',
         note: qrExchangeItems.length > 0 ? 'Đổi hàng nhanh' : 'Trả hàng nhanh',
-        staff: currUser?.name || '',
+        staff: currUser?.name || '', staffId: currUser?.id,
         isExchange: qrExchangeItems.length > 0,
         exchangeItems: qrExchangeItems.map(i => ({ ...i, total: getReturnItemTotal(i) })),
         exchangeTotal: exchangeTotal,
@@ -10140,7 +10416,7 @@ async function processQuickReturn() {
     if (paymentBtn) {
         paymentBtn.onclick = directCheckout;
         const payKey3 = db.settings?.shortcuts?.pay || 'F4';
-        paymentBtn.innerHTML = `✅ Thanh toán (${payKey3})`;
+        paymentBtn.innerHTML = `✅ Thanh toán (${escapeHtml(payKey3)})`;
         paymentBtn.style.background = '';
     }
     if (cartHeader) {
@@ -10163,6 +10439,8 @@ async function processQuickReturn() {
 // Note: exchangeItems is declared at top of script (line 93)
 
 // Toggle exchange section based on reason selection
+let modalExchangeItems = [];
+
 function onReturnReasonChange() {
     const reason = $('return-reason')?.value;
     const exchangeSection = $('exchange-section');
@@ -10175,7 +10453,8 @@ function onReturnReasonChange() {
     } else {
         if (exchangeSection) exchangeSection.style.display = 'none';
         if (processBtn) processBtn.innerHTML = '✅ Xác nhận trả hàng';
-        exchangeItems = [];
+        modalExchangeItems = [];
+        renderExchangeItems();
     }
 }
 
@@ -10235,11 +10514,11 @@ function addExchangeProduct(productId) {
     const product = db.products.find(p => sameStoredId(p.id, productId));
     if (!product) return;
 
-    const existing = exchangeItems.find(x => sameStoredId(x.id, productId));
+    const existing = modalExchangeItems.find(x => sameStoredId(x.id, productId));
     if (existing) {
         existing.qty++;
     } else {
-        exchangeItems.push({
+        modalExchangeItems.push({
             id: product.id,
             name: product.name,
             price: product.price,
@@ -10254,19 +10533,19 @@ function addExchangeProduct(productId) {
 
 // Remove product from exchange list
 function removeExchangeProduct(productId) {
-    exchangeItems = exchangeItems.filter(x => !sameStoredId(x.id, productId));
+    modalExchangeItems = modalExchangeItems.filter(x => !sameStoredId(x.id, productId));
     renderExchangeItems();
     updateExchangeCalculation();
 }
 
 // Modify exchange item quantity
 function modifyExchangeQty(productId, delta) {
-    const item = exchangeItems.find(x => sameStoredId(x.id, productId));
+    const item = modalExchangeItems.find(x => sameStoredId(x.id, productId));
     if (!item) return;
 
     item.qty += delta;
     if (item.qty <= 0) {
-        exchangeItems = exchangeItems.filter(x => !sameStoredId(x.id, productId));
+        modalExchangeItems = modalExchangeItems.filter(x => !sameStoredId(x.id, productId));
     }
 
     renderExchangeItems();
@@ -10278,14 +10557,14 @@ function renderExchangeItems() {
     const list = $('modal-exchange-items-list');
     if (!list) return;
 
-    if (exchangeItems.length === 0) {
+    if (modalExchangeItems.length === 0) {
         list.innerHTML = `<div style="padding:8px; text-align:center; color:var(--text-muted); font-size:12px;">
             Chưa chọn sản phẩm đổi. Bấm "+ Thêm SP" để chọn.
         </div>`;
         return;
     }
 
-    list.innerHTML = exchangeItems.map(item => {
+    list.innerHTML = modalExchangeItems.map(item => {
         const itemIdJs = escapeJsArgument(item.id);
         return `
         <div class="d-flex justify-between items-center" 
@@ -10312,7 +10591,7 @@ function updateExchangeCalculation() {
     const returnAmount = parseInt((returnAmountEl?.value || '0').replace(/\D/g, '')) || 0;
 
     // Calculate new products total
-    const newAmount = exchangeItems.reduce((sum, item) => sum + (item.price * item.qty), 0);
+    const newAmount = modalExchangeItems.reduce((sum, item) => sum + (item.price * item.qty), 0);
 
     // Calculate difference
     const diff = newAmount - returnAmount;
@@ -10348,7 +10627,8 @@ function openReturnModal() {
     currentReturnInvoice = null;
 
     // Reset exchange items
-    exchangeItems = [];
+    modalExchangeItems = [];
+    renderExchangeItems();
     if ($('exchange-section')) $('exchange-section').style.display = 'none';
     if ($('return-reason')) $('return-reason').value = 'defect';
     if ($('btn-process-return')) $('btn-process-return').innerHTML = '✅ Xác nhận trả hàng';
@@ -10380,7 +10660,7 @@ function renderRecentOrdersForReturn() {
     // Filter by product name
     if (productSearch) {
         orders = orders.filter(inv =>
-            getInvoiceItems(inv).some(item => item.name.toLowerCase().includes(productSearch))
+            getInvoiceItems(inv).some(item => String(item?.name || '').toLowerCase().includes(productSearch))
         );
     }
 
@@ -10444,8 +10724,8 @@ function renderRecentOrdersForReturn() {
 }
 
 function selectInvoiceForReturn(invoiceId) {
-    $('return-invoice-search').value = String(invoiceId ?? '').slice(-6);
-    searchInvoiceForReturn();
+    $('return-invoice-search').value = String(invoiceId ?? '');
+    searchInvoiceForReturn(invoiceId);
 }
 
 // Filter return orders by product name
@@ -10477,7 +10757,7 @@ function toggleReturnDateFilter() {
 }
 
 // Set return date preset
-function setReturnDatePreset(preset) {
+function setReturnDatePreset(preset, button = null) {
     const now = getAppDate();
     let from = null;
     let to = new Date(now);
@@ -10487,7 +10767,7 @@ function setReturnDatePreset(preset) {
     document.querySelectorAll('#return-date-filter-menu .date-preset-btn').forEach(btn => {
         btn.classList.remove('active');
     });
-    event.target.classList.add('active');
+    button?.classList.add('active');
 
     // Hide custom section by default
     const customSection = $('return-custom-date-section');
@@ -10583,14 +10863,15 @@ function clearReturnFilters() {
     toast('Đã xóa bộ lọc', 'success', true, "returns.da-xoa-bo-loc");
 }
 
-function searchInvoiceForReturn() {
+function searchInvoiceForReturn(selectedId) {
     const search = ($('return-invoice-search')?.value || '').trim().toLowerCase();
     if (!search) return toast("Nhập mã hóa đơn!", "warning", true, "history.nhap-ma-hoa-don");
 
-    const inv = db.invoices.find(i => {
-        const storedId = String(i.id ?? '');
-        return storedId.toLowerCase().includes(search) || storedId.slice(-6).toLowerCase() === search;
-    });
+    const exact = db.invoices.filter(i => sameStoredId(i.id, selectedId ?? search));
+    const suffix = exact.length ? exact : db.invoices.filter(i => String(i.id ?? '').slice(-6).toLowerCase() === search);
+    const matches = suffix.length ? suffix : db.invoices.filter(i => String(i.id ?? '').toLowerCase().includes(search));
+    if (matches.length > 1) return toast('Có nhiều hóa đơn phù hợp. Chọn đúng đơn trong danh sách hoặc nhập mã đầy đủ.', 'warning', true, 'system.loi');
+    const inv = matches[0];
     if (!inv) return toast("Không tìm thấy hóa đơn!", "error", true, "system.khong-tim-thay-hoa-don");
     if (blockIncompleteInvoiceMutation(inv)) return;
 
@@ -10739,7 +11020,7 @@ async function processReturn() {
     const isExchange = $('return-reason')?.value === 'exchange';
 
     // Validate exchange: must have exchange items
-    if (isExchange && exchangeItems.length === 0) {
+    if (isExchange && modalExchangeItems.length === 0) {
         return toast("Vui lòng chọn sản phẩm đổi lấy!", "error", true, "returns.vui-long-chon-san-pham-doi-lay");
     }
 
@@ -10754,7 +11035,7 @@ async function processReturn() {
     let exchangeTotal = 0;
     let difference = 0; // Positive = refund to customer, negative = customer pays extra
     if (isExchange) {
-        exchangeTotal = exchangeItems.reduce((sum, item) => sum + (item.price * item.qty), 0);
+        exchangeTotal = modalExchangeItems.reduce((sum, item) => sum + (item.price * item.qty), 0);
         difference = refundAmount - exchangeTotal;
     } else {
         difference = refundAmount;
@@ -10762,7 +11043,7 @@ async function processReturn() {
 
     // Confirm action
     let confirmMsg = isExchange
-        ? `Xác nhận ĐỔI HÀNG?\n\nTrả: ${returnItems.length} SP = ${money(refundAmount)}\nĐổi: ${exchangeItems.length} SP = ${money(exchangeTotal)}\nChênh lệch: ${difference > 0 ? 'Hoàn khách ' + money(difference) : difference < 0 ? 'Khách trả thêm ' + money(Math.abs(difference)) : 'Ngang giá'}`
+        ? `Xác nhận ĐỔI HÀNG?\n\nTrả: ${returnItems.length} SP = ${money(refundAmount)}\nĐổi: ${modalExchangeItems.length} SP = ${money(exchangeTotal)}\nChênh lệch: ${difference > 0 ? 'Hoàn khách ' + money(difference) : difference < 0 ? 'Khách trả thêm ' + money(Math.abs(difference)) : 'Ngang giá'}`
         : `Xác nhận trả ${returnItems.length} sản phẩm?\nTổng tiền hoàn: ${money(refundAmount)}`;
 
     if (!confirm(confirmMsg)) return;
@@ -10771,16 +11052,17 @@ async function processReturn() {
         id: Date.now().toString(),
         date: getAppDate().toISOString(),
         invoiceId: currentReturnInvoice.id,
+        ...(NTKIOTDataModel.resolveStaffId(currentReturnInvoice, db.users) != null ? { sourceStaffId: NTKIOTDataModel.resolveStaffId(currentReturnInvoice, db.users) } : {}),
         cust: currentReturnInvoice.cust,
         custId: currentReturnInvoice.custId,
         returnItems: returnItems,
         refundAmount,
         reason: $('return-reason')?.value || 'other',
         note: $('return-note')?.value || '',
-        staff: currUser?.name || '',
+        staff: currUser?.name || '', staffId: currUser?.id,
         // Exchange specific fields
         isExchange: isExchange,
-        exchangeItems: isExchange ? [...exchangeItems] : [],
+        exchangeItems: isExchange ? [...modalExchangeItems] : [],
         exchangeTotal: exchangeTotal,
         difference: difference,
         returnTotal: refundAmount
@@ -10817,7 +11099,7 @@ async function processReturn() {
 
     // If exchange, update stock for new items (subtract) + Add stock history
     if (isExchange) {
-        exchangeItems.forEach(item => {
+        modalExchangeItems.forEach(item => {
             const p = db.products.find(x => sameStoredId(x.id, item.id));
             if (p) {
                 p.stock -= item.qty;
@@ -10867,7 +11149,7 @@ async function processReturn() {
     if (!await saveReturnAndPreview(returnRecord.id, returnCommit)) return;
 
     // Reset exchange items
-    exchangeItems = [];
+    modalExchangeItems = [];
 
     const successMsg = isExchange
         ? `Đổi hàng thành công! ${difference > 0 ? 'Hoàn khách: ' + money(difference) : difference < 0 ? 'Khách trả thêm: ' + money(Math.abs(difference)) : 'Ngang giá'}`
@@ -11377,6 +11659,8 @@ function buildReturnSlipHtml(r) {
 function printReturnSlip(returnId) {
     const r = db.returns?.find(x => sameStoredId(x.id, returnId));
     if (!r) return toast('Không tìm thấy phiếu trả', 'error', true, "system.khong-tim-thay-phieu-tra");
+    const paper = ['58','80','a4'].includes(db.settings.paper) ? db.settings.paper : '80';
+    const receiptWidthMM = paper === '58' ? 52 : paper === 'a4' ? 190 : 72;
     const returnDisplayId = escapeHtml(String(r.id ?? '').slice(-6));
     const safeStoreName = escapeHtml(db.settings.name || 'Cửa hàng');
     const safeCustomer = escapeHtml(r.customer?.name || r.cust || 'Khách lẻ');
@@ -11428,7 +11712,7 @@ function printReturnSlip(returnId) {
     <meta charset="UTF-8">
     <title>Phiếu trả #${returnDisplayId}</title>
     <style>
-        @page { size: 72mm auto; margin: 0; }
+        @page { size: ${paper === 'a4' ? 'A4' : paper + 'mm auto'}; margin: 0; }
         body { margin: 0; padding: 0; font-family: Arial, sans-serif; }
         .preview-controls {
             position: fixed; top: 0; left: 0; right: 0;
@@ -11446,8 +11730,8 @@ function printReturnSlip(returnId) {
         .content-wrapper { margin-top: 70px; display: flex; justify-content: center; }
         @media print {
             .preview-controls { display: none !important; }
-            .content-wrapper { margin-top: 0; display: block; width: 72mm; max-width: 72mm; box-sizing: border-box; background: transparent !important; border-radius: 0; box-shadow: none; padding: 0; }
-            .content-wrapper > div { width: 72mm !important; max-width: 72mm !important; box-sizing: border-box !important; }
+            .content-wrapper { margin-top: 0; display: block; width: ${receiptWidthMM}mm; max-width: ${receiptWidthMM}mm; box-sizing: border-box; background: transparent !important; border-radius: 0; box-shadow: none; padding: 0; }
+            .content-wrapper > div { width: ${receiptWidthMM}mm !important; max-width: ${receiptWidthMM}mm !important; box-sizing: border-box !important; }
         }
         @media screen {
             html, body { width: 100%; max-width: 100%; }
@@ -11456,7 +11740,7 @@ function printReturnSlip(returnId) {
             .preview-controls > span { flex: 1 1 240px; min-width: 0; overflow-wrap: anywhere; }
             .preview-controls > div { flex: 0 0 auto; display: flex; gap: 8px; }
             .preview-controls button { margin-left: 0; }
-            .content-wrapper { margin: 0 auto; display: block; width: 72mm; max-width: 72mm; box-sizing: border-box; background: white; border-radius: 4px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }
+            .content-wrapper { margin: 0 auto; display: block; width: ${receiptWidthMM}mm; max-width: ${receiptWidthMM}mm; box-sizing: border-box; background: white; border-radius: 4px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }
             .content-wrapper > div { width: 100% !important; max-width: 100% !important; box-sizing: border-box !important; }
         }
     </style>
@@ -11484,6 +11768,7 @@ function printReturnSlip(returnId) {
         const printBtn = iframeDoc.getElementById('print-btn');
         const closeBtn = iframeDoc.getElementById('close-btn');
         if (printBtn) printBtn.onclick = () => {
+            if (desktop?.printers?.print) { void printPreviewDocument(printIframe, 'receipt', paper); return; }
             try {
                 if (typeof printIframe.contentWindow?.print !== 'function') throw new Error('Print is unavailable');
                 printIframe.contentWindow.print();
@@ -12052,6 +12337,7 @@ let settingsSavedFingerprint = '';
 let settingsDirty = false;
 let pendingSettingsRoute = null;
 let settingsSearchExpansion = null;
+let settingsLoadToken = 0;
 
 function getScannerMode(settings = db?.settings || {}) {
     if (settings.scannerAutoAdd !== false) return 'auto';
@@ -12091,10 +12377,18 @@ function syncSettingsDirtyIndicator() {
     if (saveBar) saveBar.hidden = !settingsDirty;
 }
 
-function markSettingsBaseline() {
-    settingsSavedFingerprint = getSettingsFingerprint();
-    settingsDirty = false;
-    syncSettingsDirtyIndicator();
+function markSettingsBaseline(keys = null) {
+    const current = getSettingsFingerprint();
+    if (keys && settingsSavedFingerprint) {
+        const baseline = JSON.parse(settingsSavedFingerprint), fields = JSON.parse(current);
+        keys.forEach(key => { baseline[key] = fields[key]; });
+        settingsSavedFingerprint = JSON.stringify(baseline);
+        refreshSettingsDirtyState();
+    } else {
+        settingsSavedFingerprint = current;
+        settingsDirty = false;
+        syncSettingsDirtyIndicator();
+    }
 }
 
 function refreshSettingsDirtyState() {
@@ -12190,8 +12484,11 @@ function openDateTimeSettings() {
 }
 
 function loadSets() {
+    const loadToken = ++settingsLoadToken, epoch = desktopSessionEpoch, actorId = getCurrentUserRecord()?.id;
     if ($('settings-search')?.value) clearSettingsSearch();
     const s = db.settings;
+    applyTheme(s.theme || 'light', false);
+    if (!s.qr && $('set-qr-view')) { $('set-qr-view').removeAttribute('src'); $('set-qr-view').style.display = 'none'; }
     if (typeof NTKIOTNotifications !== 'undefined') NTKIOTNotifications.renderSettings(s.notificationPreferences);
     if ($('set-name')) $('set-name').value = s.name || '';
     if ($('set-addr')) $('set-addr').value = s.addr || '';
@@ -12212,7 +12509,7 @@ function loadSets() {
     if ($('set-label-paper')) $('set-label-paper').value = s.labelPaper || 110;
     if ($('set-label-columns')) $('set-label-columns').value = s.labelColumns || 3;
     if ($('set-label-size')) $('set-label-size').value = s.labelSize || '35x22';
-    if ($('set-label-gap')) $('set-label-gap').value = s.labelGap || 2;
+    if ($('set-label-gap')) $('set-label-gap').value = s.labelGap ?? 2;
     if ($('set-scanner-mode')) $('set-scanner-mode').value = getScannerMode(s);
     if ($('set-theme')) $('set-theme').value = s.theme || 'light';
     if ($('set-disable-login')) $('set-disable-login').checked = s.disableLogin === true;
@@ -12223,7 +12520,7 @@ function loadSets() {
     }
     if ($('set-backup-limit')) $('set-backup-limit').value = getBackupLimit(s.backupLimit);
     updateBackupStats();
-    if ($('set-low-stock')) $('set-low-stock').value = s.lowStock || 5;
+    if ($('set-low-stock')) $('set-low-stock').value = s.lowStock ?? 5;
     if ($('set-ui-size')) {
         $('set-ui-size').value = s.uiSize || 'medium';
         applyUISize(s.uiSize || 'medium');
@@ -12234,20 +12531,23 @@ function loadSets() {
     // Load all keyboard shortcuts via renderShortcutsSettings()
     if (typeof renderShortcutsSettings === 'function') renderShortcutsSettings();
 
-    // Load printers
+    // Preserve the saved printer before the asynchronous enumeration completes.
+    const printerSelect = $('set-printer');
+    if (printerSelect) {
+        printerSelect.innerHTML = '<option value="">Mặc định hệ thống</option>' +
+            (s.printer ? `<option value="${escapeAttr(s.printer)}">${escapeHtml(s.printer)}</option>` : '');
+        printerSelect.value = s.printer || '';
+    }
     if (desktop?.printers?.list) {
         desktop.printers.list().then(printers => {
+            if (loadToken !== settingsLoadToken || epoch !== desktopSessionEpoch || !sameStoredId(actorId, getCurrentUserRecord()?.id)) return;
             const sel = $('set-printer');
             if (!sel) return;
-            sel.innerHTML = '<option value="">Mặc định hệ thống</option>';
-            printers.forEach(p => {
-                const opt = document.createElement('option');
-                opt.value = p.name;
-                opt.innerText = p.name + (p.isDefault ? ' (Mặc định)' : '');
-                if (s.printer === p.name) opt.selected = true;
-                sel.appendChild(opt);
-            });
-        }).catch(() => { });
+            const selected = sel.value;
+            const names = [...new Set([selected, ...printers.map(printer => printer.name)].filter(Boolean))];
+            sel.innerHTML = '<option value="">Mặc định hệ thống</option>' + names.map(name => `<option value="${escapeAttr(name)}">${escapeHtml(name)}</option>`).join('');
+            sel.value = selected;
+        }).catch(() => {});
     }
 
     // Load time offset settings
@@ -12359,7 +12659,7 @@ async function saveSets() {
     nextSettings.labelPaper = parseInt($('set-label-paper')?.value) || 110;
     nextSettings.labelColumns = parseInt($('set-label-columns')?.value) || 3;
     nextSettings.labelSize = $('set-label-size')?.value || '35x22';
-    nextSettings.labelGap = parseInt($('set-label-gap')?.value) || 2;
+    nextSettings.labelGap = [0,1,2,3].includes(Number($('set-label-gap')?.value)) ? Number($('set-label-gap').value) : 2;
     Object.assign(nextSettings, getScannerFlags($('set-scanner-mode')?.value || getScannerMode(previousSettings)));
 
     // Save time offset
@@ -12444,7 +12744,7 @@ async function toggleTimeOverride() {
             return;
         }
         updateTimeOverrideBadge();
-        markSettingsBaseline();
+        markSettingsBaseline(['timeOverride', 'customDateTime']);
         toast("Đã tắt tùy chỉnh ngày giờ - sử dụng giờ hệ thống", 'success', true, "system.da-tat-tuy-chinh-ngay-gio-su-dung-gio-he");
     } else {
         const el = $('set-custom-datetime');
@@ -12482,7 +12782,7 @@ async function updateTimeOffset() {
     }
     updateTimeDiffDisplay();
     updateTimeOverrideBadge();
-    markSettingsBaseline();
+    markSettingsBaseline(['timeOverride', 'customDateTime']);
     toast("Đã cập nhật ngày giờ ứng dụng!", 'success', true, "system.da-cap-nhat-ngay-gio-ung-dung");
 
     } catch (error) { return reportDataMutationFailure(mutationToken, error); }
@@ -12512,7 +12812,7 @@ async function resetTimeToSystem() {
     if ($('time-override-container')) $('time-override-container').style.display = 'none';
     updateTimeDiffDisplay();
     updateTimeOverrideBadge();
-    markSettingsBaseline();
+    markSettingsBaseline(['timeOverride', 'customDateTime']);
     toast("Đã đồng bộ với giờ hệ thống!", 'success', true, "system.da-dong-bo-voi-gio-he-thong");
 
     } catch (error) { return reportDataMutationFailure(mutationToken, error); }
@@ -12599,13 +12899,7 @@ function getStaffDisplayName(user) {
 }
 
 function invoiceBelongsToStaff(inv, user) {
-    const staff = inv?.staff || '';
-    if (!user || !staff) return false;
-    const legacyDisplayName = `NV0000_${user.name || 'Nhân viên'}`;
-    return staff === user.name ||
-        staff === legacyDisplayName ||
-        staff === getStaffDisplayName(user) ||
-        (!!user.code && staff.startsWith(`${user.code}_`));
+    return !!user && sameStoredId(NTKIOTDataModel.resolveStaffId(inv, db.users), user.id);
 }
 
 function getStaffPeriodRange(period) {
@@ -12669,19 +12963,31 @@ function calculateStaffSalary(staffId, startDate, endDate, userRecord = null) {
         : db.users.find(u => sameStoredId(u.id, staffId));
     if (!user) return { base: 0, commission: 0, revenue: 0, orders: 0, total: 0 };
 
-    const invoices = db.invoices.filter(inv => {
-        const d = new Date(inv.date);
-        return invoiceBelongsToStaff(inv, user) && d >= startDate && d <= endDate;
-    });
-
-    const revenue = invoices.reduce((sum, inv) => sum + toFiniteNumber(inv.total), 0);
+    const ledger = new Map(db.invoices.map((invoice, index) => [invoice.id != null ? 'id:' + String(invoice.id) : 'legacy:' + index, invoice]));
+    for (const record of db.returns || []) {
+        const snapshot = record.deletedInvoice;
+        if (snapshot?.id != null && !ledger.has('id:' + String(snapshot.id))) ledger.set('id:' + String(snapshot.id), snapshot);
+    }
+    const inRange = value => { const date = new Date(value); return Number.isFinite(date.getTime()) && date >= startDate && date <= endDate; };
+    const invoices = [...ledger.values()].filter(invoice => invoiceBelongsToStaff(invoice, user) && inRange(invoice.date));
+    let revenue = invoices.reduce((sum, invoice) => sum + toFiniteNumber(invoice.total), 0);
+    let unattributedReturns = 0;
+    for (const record of db.returns || []) {
+        if (!inRange(record.date)) continue;
+        const linked = record.invoiceId != null && record.invoiceId !== '' && record.invoiceId !== 'QUICK_RETURN';
+        const source = linked ? ledger.get('id:' + String(record.invoiceId)) : record;
+        const owner = linked && record.sourceStaffId != null ? record.sourceStaffId : NTKIOTDataModel.resolveStaffId(source, db.users);
+        if (owner == null) { unattributedReturns++; continue; }
+        if (sameStoredId(owner, user.id)) revenue -= getReturnDisplayTotals(record).difference;
+    }
     const orders = invoices.length;
     const baseSalary = toFiniteNumber(user.baseSalary);
     const commissionRate = getValidCommissionRate(user.commission) ?? 0;
-    const commissionAmount = revenue * (commissionRate / 100);
+    const commissionAmount = Math.max(0, revenue) * (commissionRate / 100);
 
     return {
         base: baseSalary,
+        unattributedReturns,
         commission: commissionAmount,
         commissionRate: commissionRate,
         revenue: revenue,
@@ -12721,7 +13027,7 @@ function canExportStaffSalary(actor) {
 function canEditUser(actor, target) {
     if (!actor || !target) return false;
     if (actor.role === 'admin') return true;
-    if (actor.role === 'manager') return target.role === 'staff';
+    if (actor.role === 'manager') return target.role === 'staff' || sameStoredId(actor.id, target.id);
     return actor.role === 'staff' && sameStoredId(actor.id, target.id);
 }
 
@@ -12811,7 +13117,7 @@ function viewUserDetail(id) {
             <div class="user-detail-item"><span>🪪 Căn cước:</span><strong>${escapeHtml(u.idCard || '-')}</strong></div>
         </div>
         
-        ${actor.role === 'admin' ? `
+        ${canExportStaffSalary(actor) ? `
         <div class="staff-detail-salary">
             <div class="staff-detail-salary-title">💰 Thông tin lương</div>
             <div class="user-detail-grid">
@@ -12840,6 +13146,8 @@ function viewUserDetail(id) {
     `;
 
     // Store current viewing user
+    const editButton = $('user-detail-modal').querySelector?.('[onclick*="openUserModal"]');
+    if (editButton) editButton.hidden = !canEditUser(actor, u);
     $('user-detail-modal').dataset.userId = u.id;
     $('user-detail-modal').classList.add('active');
 }
@@ -12909,7 +13217,7 @@ function openUserModal(id = null) {
         if ($('u-fullname')) $('u-fullname').value = '';
         if ($('u-phone')) $('u-phone').value = '';
         if ($('u-birthday')) $('u-birthday').value = '';
-        if ($('u-startdate')) $('u-startdate').value = getAppDate().toISOString().split('T')[0];
+        if ($('u-startdate')) $('u-startdate').value = toLocalDateStr(getAppDate());
         if ($('u-idcard')) $('u-idcard').value = '';
         if ($('u-basesalary')) $('u-basesalary').value = '';
         if ($('u-commission')) $('u-commission').value = '';
@@ -13041,6 +13349,8 @@ async function saveUser() {
     if ($('staff-view')?.classList.contains('active')) renderStaffView();
     else renderUsers();
     closeModal('user-modal');
+    updateAuthPanel(); renderNav(); applySettingsPermissions();
+    if (!['admin','manager'].includes(currUser?.role) && ['staff-view','management-view'].includes(document.querySelector('.view.active')?.id)) router('pos', { skipSettingsDirty: true });
     toast("Đã lưu!", 'success', true, "staff.da-luu");
 
     } catch (error) { return reportDataMutationFailure(mutationToken, error); }
@@ -13213,6 +13523,7 @@ function renderStaffView() {
 }
 
 function drawStaffChart(data) {
+    data = Array.isArray(data) ? data.slice(0, 6) : [];
     const hasData = Array.isArray(data) && data.length > 0;
     const emptyState = $('staff-chart-empty');
     if (emptyState) emptyState.hidden = hasData;
@@ -13229,8 +13540,10 @@ function drawStaffChart(data) {
         return;
     }
 
-    const maxVal = Math.max(...data.map(d => d.revenue), 100000);
-    const tickValues = Array.from({ length: 5 }, (_, index) => index * (maxVal / 4));
+    const minVal = Math.min(0, ...data.map(d => toFiniteNumber(d.revenue)));
+    const maxVal = Math.max(100000, ...data.map(d => toFiniteNumber(d.revenue)));
+    const range = maxVal - minVal;
+    const tickValues = Array.from({ length: 5 }, (_, index) => minVal + index * range / 4);
     const axisFormatter = createChartMoneyFormatter(tickValues);
     const padding = { left: 40, right: 15, top: 20, bottom: 30 };
     ctx.font = 'bold 11px system-ui';
@@ -13267,9 +13580,12 @@ function drawStaffChart(data) {
     const primaryColor = getComputedStyle(document.body).getPropertyValue('--primary').trim() || '#6366F1';
     const successColor = getComputedStyle(document.body).getPropertyValue('--success').trim() || '#10B981';
     data.slice(0, 6).forEach((d, i) => {
-        const barH = (d.revenue / maxVal) * h;
+        const value = toFiniteNumber(d.revenue);
+        const zeroY = padding.top + maxVal / range * h;
+        const valueY = padding.top + (maxVal - value) / range * h;
+        const barH = Math.abs(valueY - zeroY);
         const x = padding.left + gap + i * (barWidth + gap);
-        const y = padding.top + h - barH;
+        const y = Math.min(zeroY, valueY);
 
         ctx.fillStyle = i === 0 ? successColor : primaryColor;
         ctx.beginPath();
@@ -13285,8 +13601,8 @@ function drawStaffChart(data) {
         ctx.fillText(label, x + barWidth / 2, canvasHeight - 10);
 
         // Value on top
-        if (d.revenue > 0) {
-            ctx.fillText(formatChartMoney(d.revenue), x + barWidth / 2, Math.max(padding.top + 10, y - 5));
+        if (value !== 0) {
+            ctx.fillText(formatChartMoney(value), x + barWidth / 2, value > 0 ? Math.max(padding.top + 10, y - 5) : Math.min(padding.top + h - 2, valueY + 12));
         }
     });
 }
@@ -13305,11 +13621,11 @@ function exportStaffSalaryExcel() {
     const users = getStaffViewUsers(search);
     const data = users.map(u => {
         const s = calculateStaffSalary(u.id, startDate, endDate, u);
-        return [u.code, u.name, u.baseSalary || 0, (u.commission || 0) + '%', s.revenue, s.orders, s.commission, s.total];
+        return [u.code, u.name, s.base, s.commissionRate + '%', s.revenue, s.orders, s.commission, s.total];
     });
 
     const headers = ['Mã NV', 'Tên NV', 'Lương cứng', 'Hoa hồng', 'Doanh thu', 'Đơn hàng', 'Tiền HH', 'Tổng lương'];
-    exportToExcel(data, headers, `BangLuong_${periodLabels[period] || period}`);
+    exportToExcel(data, headers, `BangLuong_${(periodLabels[period] || (period.startsWith('year-') ? 'Năm ' + period.slice(5) : period)) || period}`);
 }
 
 // AUTH
@@ -13324,7 +13640,7 @@ async function login() {
             await waitForMutationSettlement();
             cancelBackgroundDataJobs();
             const result = await desktop.auth.login(u, p, crypto.randomUUID());
-            acceptDesktopSession(result);
+            adoptDesktopPayload(result);
             f = result?.ok ? db.users.find(user => sameStoredId(user.id, result.actor?.id)) : null;
         } catch (error) {
             toast('Không thể xác nhận phiên đăng nhập.', 'error', true, 'staff.phien-dang-nhap-khong-hop-le');
@@ -13336,13 +13652,18 @@ async function login() {
     }
     if (f) {
         clearSessionUndo();
+        resetPosBarcode();
         currUser = f;
         isAuthenticated = true;
         updateAuthPanel();
         if ($('log-p')) $('log-p').value = '';
         closeModal('login-modal');
         renderNav();
-        router('pos');
+        applyTheme(db.settings.theme || 'light', false);
+        applyUISize(db.settings.uiSize || 'medium', false);
+        setupAutoBackup(); populateYearOptions();
+        loadTabState(activeTabId);
+        router('pos', { skipSettingsDirty: true });
         logActivity('Đăng nhập', f.name);
         toast("Đăng nhập thành công!", 'success', true, "staff.dang-nhap-thanh-cong");
     } else {
@@ -13357,6 +13678,8 @@ async function login() {
 }
 
 async function logout() {
+    saveCurrentTabState();
+    if (invoiceTabs.some(tab => tab.dirty || tab.returnItems?.length || tab.exchangeItems?.length) && !confirm('Đăng xuất sẽ bỏ đơn chưa lưu trong phiên này. Tiếp tục?')) return false;
     if (closeAllModals() === false) return false;
     if (desktop?.auth) {
         if (authTransitionPending) return false;
@@ -13366,7 +13689,7 @@ async function logout() {
             cancelBackgroundDataJobs();
             const result = await desktop.auth.logout();
             if (!result?.ok) return false;
-            acceptDesktopSession(result);
+            adoptDesktopPayload(result);
         } catch (error) {
             toast('Không thể xác nhận đăng xuất. Vui lòng thử lại.', 'error', true, 'staff.phien-dang-nhap-khong-hop-le');
             return false;
@@ -13466,6 +13789,8 @@ function renderHistoryTab(tab) {
 }
 
 function router(id) {
+    cancelPosBarcode();
+    selectedStockEntries.clear();
     const options = arguments[1] || {};
     if (!isAuthenticated) {
         showLoginModal();
@@ -13590,7 +13915,7 @@ function renderMgmtTab(tab) {
         renderStockHistory();
         // Update inventory stats
         const totalValue = db.products.reduce((a, p) => a + (p.cost || 0) * (p.stock || 0), 0);
-        const lowStock = db.settings.lowStock || 5;
+        const lowStock = db.settings.lowStock ?? 5;
         setStatMoney($('mgmt-inv-value'), totalValue);
         if ($('mgmt-inv-products')) $('mgmt-inv-products').innerText = db.products.length.toLocaleString('vi-VN');
         if ($('mgmt-low-stock')) $('mgmt-low-stock').innerText = db.products.filter(p => p.stock > 0 && p.stock <= lowStock).length.toLocaleString('vi-VN');
@@ -13723,8 +14048,7 @@ function setDatePreset(prefix, preset) {
             label = '📅 30 ngày qua';
             break;
         case 'quarter':
-            from.setMonth(Math.floor(from.getMonth() / 3) * 3);
-            from.setDate(1);
+            from = new Date(now.getFullYear(), Math.floor(now.getMonth() / 3) * 3, 1);
             label = '📅 Quý này';
             break;
         case 'year':
@@ -13755,6 +14079,13 @@ function setDatePreset(prefix, preset) {
             }
             label = '📅 Tất cả';
             break;
+    }
+
+    if (preset === 'all' && prefix !== 'stock') {
+        const records = prefix === 'hist' ? db.invoices : prefix === 'returns' ? db.returns :
+            [...db.invoices, ...db.returns, ...db.returns.map(record => record.deletedInvoice).filter(Boolean)];
+        const dates = records.map(record => new Date(record.date || record.time).getTime()).filter(Number.isFinite);
+        if (dates.length) { from = new Date(dates.reduce((min, date) => Math.min(min, date), dates[0])); to = new Date(dates.reduce((max, date) => Math.max(max, date), dates[0])); }
     }
 
     // Update inputs with LOCAL timezone formatting
@@ -13819,7 +14150,7 @@ const calendarState = {};
 function initCalendar(prefix) {
     if (!calendarState[prefix]) {
         calendarState[prefix] = {
-            currentMonth: new Date(),
+            currentMonth: new Date(getAppDate().getFullYear(), getAppDate().getMonth(), 1),
             startDate: null,
             endDate: null,
             selectingEnd: false
@@ -13896,6 +14227,7 @@ function renderCalendar(prefix) {
 
 function navigateCalendar(prefix, delta) {
     const state = calendarState[prefix];
+    state.currentMonth.setDate(1);
     state.currentMonth.setMonth(state.currentMonth.getMonth() + delta);
     renderCalendar(prefix);
 }
@@ -13965,7 +14297,7 @@ function renderManagement() {
 
     if ($('mgmt-tab-inventory')?.classList.contains('active')) {
         const totalValue = db.products.reduce((a, p) => a + (p.cost || 0) * (p.stock || 0), 0);
-        const lowStock = db.settings.lowStock || 5;
+        const lowStock = db.settings.lowStock ?? 5;
         const totalProducts = db.products.length;
         const lowStockCount = db.products.filter(p => p.stock > 0 && p.stock <= lowStock).length;
         const outOfStockCount = db.products.filter(p => p.stock <= 0).length;
@@ -14775,8 +15107,7 @@ function exportMgmtReportExcel() {
     ]);
 
     const filename = `Baocao_${toLocalDateStr(fromDate)}_${toLocalDateStr(toDate)}`;
-    exportToExcel(data, headers, filename, { appendDate: false, logActivity: false });
-    toast('Đã xuất Excel!', 'success', true, "reports.da-xuat-excel");
+    return exportToExcel(data, headers, filename, { appendDate: false, logActivity: false });
 }
 
 function exportMgmtReportPDF() {
@@ -14982,7 +15313,7 @@ function openReportViewerModal() {
                             <td style="color:#b45309;font-weight:600;text-align:right;">${money(orderCost)}</td>
                             <td style="color:#047857;font-weight:700;text-align:right;">${money(orderProfit)}</td>
                         </tr>
-                        ${productDetailsHtml ? `<tbody class="order-details-row" id="order-details-${orderIdAttr}" style="display:none;">${productDetailsHtml}</tbody>` : ''}`;
+                        ${productDetailsHtml ? `<tr class="order-details-row" id="order-details-${orderIdAttr}" style="display:none;">${'<td colspan="8" style="padding:0"><table style="width:100%"><tbody>' + productDetailsHtml + '</tbody></table></td>'}</tr>` : ''}`;
     }).join('')}
                 </tbody>
             </table>
@@ -15076,7 +15407,7 @@ function refreshReportModalContent(fromDate, toDate) {
                             <td style="color:#b45309;font-weight:600;text-align:right;">${money(orderCost)}</td>
                             <td style="color:#047857;font-weight:700;text-align:right;">${money(orderProfit)}</td>
                         </tr>
-                        ${productDetailsHtml ? `<tbody class="order-details-row" id="order-details-${orderIdAttr}" style="display:none;">${productDetailsHtml}</tbody>` : ''}`;
+                        ${productDetailsHtml ? `<tr class="order-details-row" id="order-details-${orderIdAttr}" style="display:none;">${'<td colspan="8" style="padding:0"><table style="width:100%"><tbody>' + productDetailsHtml + '</tbody></table></td>'}</tr>` : ''}`;
     }).join('')}
                 </tbody>
             </table>
@@ -15092,7 +15423,7 @@ function toggleReportOrderDetails(orderId) {
     if (!detailsRow) return;
 
     if (detailsRow.style.display === 'none') {
-        detailsRow.style.display = 'table-row-group';
+        detailsRow.style.display = 'table-row';
         if (expandIcon) expandIcon.textContent = '▼';
         // Add click-to-collapse when expanded
         detailsRow.onclick = function (e) {
@@ -15198,7 +15529,7 @@ function applySettingsPermissions() {
 
         // Hide staff password section for admin/manager
         const staffPassSection = $('staff-password-section');
-        if (staffPassSection) staffPassSection.style.display = 'none';
+        if (staffPassSection) staffPassSection.style.display = '';
     }
 }
 
@@ -15459,8 +15790,9 @@ function toast(m, t = "success", dedupe = true, eventId) {
     setTimeout(() => d.remove(), 3500);
 }
 
-function openModal(id) { $(id)?.classList.add('active'); }
+function openModal(id) { cancelPosBarcode(); $(id)?.classList.add('active'); }
 function closeModal(id) {
+    if (id === 'return-modal') modalExchangeItems = [];
     if (id === 'quick-edit-product-popup') { closeQuickEditProduct(); return true; }
     if (id === 'purchase-order-modal') closeQuickEditProduct();
     if (id === 'po-history-modal') {
@@ -15510,11 +15842,11 @@ function compress(inp, cb) {
 function exportToExcel(data, headers, filename, options = {}) {
     if (!data || data.length === 0) {
         toast("Không có dữ liệu để xuất!", "warning", true, "reports.khong-co-du-lieu-de-xuat");
-        return;
+        return false;
     }
-    if (!XLSX) {
+    if (typeof XLSX === 'undefined' || !XLSX) {
         toast("Thư viện Excel không khả dụng!", "error", true, "system.thu-vien-excel-khong-kha-dung");
-        return;
+        return false;
     }
 
     const worksheet = XLSX.utils.aoa_to_sheet([headers, ...data]);
@@ -15538,6 +15870,7 @@ function exportToExcel(data, headers, filename, options = {}) {
 
     toast("Đã xuất Excel thành công!", "success", true, "reports.da-xuat-excel-thanh-cong");
     if (options.logActivity !== false) logActivity('Xuất Excel', downloadName);
+    return true;
 }
 
 function exportHistoryExcel() {
@@ -15606,7 +15939,7 @@ function exportProductsExcel() {
 
 function exportCustomersExcel() {
     const search = ($('cust-search')?.value || '').toLowerCase();
-    const filtered = db.custs.filter(c => c.name.toLowerCase().includes(search) || (c.phone || '').includes(search));
+    const filtered = db.custs.filter(c => c.name.toLowerCase().includes(search) || String(c.phone ?? '').includes(search));
 
     const groupLabels = { normal: 'Thường', silver: 'Bạc', gold: 'Vàng', vip: 'VIP' };
     const headers = ['Tên khách hàng', 'Nhóm', 'Điện thoại', 'Địa chỉ', 'Email', 'Điểm tích lũy', 'Công nợ', 'Tổng mua'];
@@ -15819,9 +16152,9 @@ function exportStockHistoryExcel() {
     const headers = ['Thời gian', 'Loại', 'Sản phẩm', 'Số lượng', 'Giá', 'Tổng tiền', 'Ghi chú', 'Người thực hiện'];
     const data = list.map(h => [
         new Date(h.date).toLocaleString('vi-VN'),
-        typeLabels[h.type] || h.type,
+        stockHistoryLookup(typeLabels, h.type, h.type),
         h.productName,
-        h.type === 'out' ? -h.qty : h.qty,
+        isStockHistoryOut(h) ? -toFiniteNumber(h.qty) : toFiniteNumber(h.qty),
         toFiniteNumber(h.price),
         toFiniteNumber(h.total),
         h.note || '',
@@ -15947,8 +16280,8 @@ function exportProductsPDF() {
         return;
     }
 
-    const lowStock = db.settings.lowStock || 5;
-    const totalValue = filtered.reduce((sum, p) => sum + (p.price * p.stock), 0);
+    const lowStock = db.settings.lowStock ?? 5;
+    const totalValue = filtered.reduce((sum, p) => sum + (toFiniteNumber(p.cost) * toFiniteNumber(p.stock)), 0);
     const outOfStock = filtered.filter(p => p.stock <= 0).length;
     const lowStockCount = filtered.filter(p => p.stock > 0 && p.stock <= lowStock).length;
 
@@ -15972,7 +16305,7 @@ function exportProductsPDF() {
                     <th>Tên sản phẩm</th>
                     <th style="width:100px">Danh mục</th>
                     <th class="text-right" style="width:100px">Giá bán</th>
-                    <th class="text-right" style="width:90px">Giá vốn</th>
+                    ${isAdminUser() ? '<th class="text-right" style="width:90px">Giá vốn</th>' : ''}
                     <th class="text-center" style="width:70px">Tồn kho</th>
                     <th style="width:60px">Đơn vị</th>
                     <th style="width:80px">Trạng thái</th>
@@ -15990,7 +16323,7 @@ function exportProductsPDF() {
                             <td><strong>${escapeHtml(p.name)}</strong></td>
                             <td>${escapeHtml(p.cat || '-')}</td>
                             <td class="text-right">${money(p.price)}</td>
-                            <td class="text-right">${money(p.cost || 0)}</td>
+                            ${isAdminUser() ? `<td class="text-right">${money(p.cost || 0)}</td>` : ''}
                             <td class="text-center">${p.stock}</td>
                             <td>${escapeHtml(p.unit || '-')}</td>
                             <td class="${statusClass}">${status}</td>
@@ -16009,7 +16342,7 @@ function exportProductsPDF() {
 // Export Customers to PDF (A4 Landscape)
 function exportCustomersPDF() {
     const search = ($('cust-search')?.value || '').toLowerCase();
-    const filtered = db.custs.filter(c => c.name.toLowerCase().includes(search) || (c.phone || '').includes(search));
+    const filtered = db.custs.filter(c => c.name.toLowerCase().includes(search) || String(c.phone ?? '').includes(search));
 
     if (filtered.length === 0) {
         toast("Không có dữ liệu để xuất!", "warning", true, "reports.khong-co-du-lieu-de-xuat");
@@ -16221,9 +16554,9 @@ function exportStockHistoryPDF() {
                     <tr>
                         <td class="text-center">${i + 1}</td>
                         <td>${new Date(h.date).toLocaleString('vi-VN')}</td>
-                        <td class="${h.type === 'in' ? 'text-success' : h.type === 'out' ? 'text-warning' : ''}">${typeLabels[h.type] || h.type}</td>
+                        <td class="${h.type === 'in' ? 'text-success' : isStockHistoryOut(h) ? 'text-warning' : ''}">${escapeHtml(stockHistoryLookup(typeLabels, h.type, h.type))}</td>
                         <td>${escapeHtml(h.productName)}</td>
-                        <td class="text-center ${h.type === 'out' ? 'text-danger' : 'text-success'}">${h.type === 'out' ? '-' : '+'}${h.qty}</td>
+                        <td class="text-center ${isStockHistoryOut(h) ? 'text-danger' : 'text-success'}">${isStockHistoryOut(h) ? '-' : '+'}${formatQty(toFiniteNumber(h.qty))}</td>
                         <td class="text-right">${money(toFiniteNumber(h.price))}</td>
                         <td class="text-right">${money(toFiniteNumber(h.total))}</td>
                         <td>${escapeHtml(h.note || '-')}</td>
@@ -16269,7 +16602,7 @@ function exportStaffSalaryPDF() {
         <div class="header">
             <h1>${escapeHtml(db.settings.name || '')}</h1>
             <h2>💼 BẢNG LƯƠNG NHÂN VIÊN</h2>
-            <p>Kỳ: ${periodLabels[period]} (${startDate.toLocaleDateString('vi-VN')} - ${endDate.toLocaleDateString('vi-VN')})</p>
+            <p>Kỳ: ${(periodLabels[period] || (period.startsWith('year-') ? 'Năm ' + period.slice(5) : period))} (${startDate.toLocaleDateString('vi-VN')} - ${endDate.toLocaleDateString('vi-VN')})</p>
         </div>
         <div class="stats">
             <div class="stat-box"><div class="label">Số nhân viên</div><div class="value">${salaryData.length}</div></div>
@@ -16334,7 +16667,7 @@ function exportStaffSalaryPDF() {
     `;
 
     openA4PrintWindow('Bảng lương nhân viên', content);
-    logActivity('Xuất PDF', `Bảng lương ${periodLabels[period]}`);
+    logActivity('Xuất PDF', `Bảng lương ${(periodLabels[period] || (period.startsWith('year-') ? 'Năm ' + period.slice(5) : period))}`);
 }
 
 // Print Stock Slip (A4 Landscape) - For single stock record
@@ -16352,7 +16685,7 @@ function printStockSlip(recordId) {
     const content = `
         <div class="header">
             <h1>${escapeHtml(db.settings.name || '')}</h1>
-            <h2 style="color: ${typeColors[record.type]}">${typeLabels[record.type] || 'PHIẾU KHO'}</h2>
+            <h2 style="color: ${stockHistoryLookup(typeColors, record.type, '#64748B')}">${stockHistoryLookup(typeLabels, record.type, 'PHIẾU KHO')}</h2>
             <p>Số phiếu: #${escapeHtml(String(record.id ?? ''))} - Ngày: ${d.toLocaleDateString('vi-VN')}</p>
         </div>
         <div style="background: #F8FAFC; padding: 20px; border-radius: 8px; margin-bottom: 20px;">
@@ -16379,7 +16712,7 @@ function printStockSlip(recordId) {
             <tbody>
                 <tr>
                     <td><strong>${escapeHtml(record.productName)}</strong></td>
-                    <td class="text-center" style="font-size: 16px; font-weight: bold; color: ${record.type === 'out' ? '#EF4444' : '#10B981'}">${record.type === 'out' ? '-' : '+'}${record.qty}</td>
+                    <td class="text-center" style="font-size: 16px; font-weight: bold; color: ${isStockHistoryOut(record) ? '#EF4444' : '#10B981'}">${isStockHistoryOut(record) ? '-' : '+'}${formatQty(toFiniteNumber(record.qty))}</td>
                     <td class="text-right">${money(toFiniteNumber(record.price))}</td>
                     <td class="text-right"><strong>${money(toFiniteNumber(record.total))}</strong></td>
                 </tr>
@@ -16387,7 +16720,7 @@ function printStockSlip(recordId) {
             <tfoot>
                 <tr style="background: #E2E8F0;">
                     <td colspan="3" class="text-right"><strong>TỔNG GIÁ TRỊ:</strong></td>
-                    <td class="text-right" style="font-size: 16px; font-weight: bold; color: ${typeColors[record.type]}">${money(toFiniteNumber(record.total))}</td>
+                    <td class="text-right" style="font-size: 16px; font-weight: bold; color: ${stockHistoryLookup(typeColors, record.type, '#64748B')}">${money(toFiniteNumber(record.total))}</td>
                 </tr>
             </tfoot>
         </table>
@@ -16409,8 +16742,8 @@ function printStockSlip(recordId) {
         <div class="footer">Ngày in: ${getAppDate().toLocaleString('vi-VN')}</div>
     `;
 
-    openA4PrintWindow(typeLabels[record.type], content);
-    logActivity('In phiếu kho', `${typeLabels[record.type]} #${record.id}`);
+    openA4PrintWindow(stockHistoryLookup(typeLabels, record.type, 'PHIẾU KHO'), content);
+    logActivity('In phiếu kho', `${stockHistoryLookup(typeLabels, record.type, 'PHIẾU KHO')} #${record.id}`);
 }
 
 
@@ -16612,7 +16945,7 @@ function exportReportPDF() {
                 <h1 style="margin: 0; color: #1E293B;">${escapeHtml(db.settings.name || '')}</h1>
                 <p style="color: #64748B; margin: 5px 0;">${escapeHtml(db.settings.addr || '')}</p>
                 <h2 style="margin: 20px 0 5px; color: #6366F1;">BÁO CÁO KINH DOANH</h2>
-                <p style="color: #94A3B8;">Kỳ báo cáo: ${periodLabels[period]} (${s.toLocaleDateString('vi-VN')} - ${e.toLocaleDateString('vi-VN')})</p>
+                <p style="color: #94A3B8;">Kỳ báo cáo: ${(periodLabels[period] || (period.startsWith('year-') ? 'Năm ' + period.slice(5) : period))} (${s.toLocaleDateString('vi-VN')} - ${e.toLocaleDateString('vi-VN')})</p>
             </div>
 
             <div style="display: flex; gap: 20px; margin-bottom: 30px;">
@@ -16657,11 +16990,11 @@ function exportReportPDF() {
                 <div style="display: flex; gap: 20px;">
                     <div style="flex: 1; background: #F0FDF4; padding: 15px; border-radius: 8px;">
                         <div style="color: #22C55E; font-weight: 600;">Còn hàng</div>
-                        <div style="font-size: 20px; font-weight: bold;">${db.products.filter(p => p.stock > (db.settings.lowStock || 5)).length} sản phẩm</div>
+                        <div style="font-size: 20px; font-weight: bold;">${db.products.filter(p => p.stock > (db.settings.lowStock ?? 5)).length} sản phẩm</div>
                     </div>
                     <div style="flex: 1; background: #FFFBEB; padding: 15px; border-radius: 8px;">
                         <div style="color: #F59E0B; font-weight: 600;">Sắp hết</div>
-                        <div style="font-size: 20px; font-weight: bold;">${db.products.filter(p => p.stock > 0 && p.stock <= (db.settings.lowStock || 5)).length} sản phẩm</div>
+                        <div style="font-size: 20px; font-weight: bold;">${db.products.filter(p => p.stock > 0 && p.stock <= (db.settings.lowStock ?? 5)).length} sản phẩm</div>
                     </div>
                     <div style="flex: 1; background: #FEF2F2; padding: 15px; border-radius: 8px;">
                         <div style="color: #EF4444; font-weight: 600;">Hết hàng</div>
@@ -16806,7 +17139,7 @@ function exportReportExcel() {
     const headers = ['Hạng mục', 'Giá trị'];
     const data = [
         ['--- BÁO CÁO KINH DOANH ---', ''],
-        ['Kỳ báo cáo', periodLabels[period]],
+        ['Kỳ báo cáo', (periodLabels[period] || (period.startsWith('year-') ? 'Năm ' + period.slice(5) : period))],
         ['Từ ngày', s.toLocaleDateString('vi-VN')],
         ['Đến ngày', e.toLocaleDateString('vi-VN')],
         ['', ''],
@@ -16820,12 +17153,12 @@ function exportReportExcel() {
         ...topProducts.map((p, i) => [`${i + 1}. ${p.name}`, p.qty]),
         ['', ''],
         ['--- TÌNH TRẠNG KHO ---', ''],
-        ['Còn hàng', db.products.filter(p => p.stock > (db.settings.lowStock || 5)).length + ' sản phẩm'],
-        ['Sắp hết', db.products.filter(p => p.stock > 0 && p.stock <= (db.settings.lowStock || 5)).length + ' sản phẩm'],
+        ['Còn hàng', db.products.filter(p => p.stock > (db.settings.lowStock ?? 5)).length + ' sản phẩm'],
+        ['Sắp hết', db.products.filter(p => p.stock > 0 && p.stock <= (db.settings.lowStock ?? 5)).length + ' sản phẩm'],
         ['Hết hàng', db.products.filter(p => p.stock <= 0).length + ' sản phẩm']
     ];
 
-    exportToExcel(data, headers, `BaoCaoKinhDoanh_${periodLabels[period]}`);
+    exportToExcel(data, headers, `BaoCaoKinhDoanh_${(periodLabels[period] || (period.startsWith('year-') ? 'Năm ' + period.slice(5) : period))}`);
 }
 
 // NOTE: Main keyboard shortcuts are handled by handleKeyboardNav() in initKeyboardNavigation()
@@ -17190,19 +17523,14 @@ async function refreshPrinters() {
 
 // Generate EAN-13 compatible barcode
 function generateEAN13() {
-    // Start with country code 890 (Vietnam) or random prefix
-    let code = '890';
-    // Add 9 random digits
-    for (let i = 0; i < 9; i++) {
-        code += Math.floor(Math.random() * 10);
+    const existing = new Set(db.products.map(product => String(product.code ?? '')));
+    for (let attempt = 0; attempt < 1000; attempt++) {
+        const stem = '890' + Array.from({ length: 9 }, () => Math.floor(Math.random() * 10)).join('');
+        const checksum = (10 - [...stem].reduce((sum, digit, index) => sum + Number(digit) * (index % 2 ? 3 : 1), 0) % 10) % 10;
+        const code = stem + checksum;
+        if (!existing.has(code)) return code;
     }
-    // Calculate check digit
-    let sum = 0;
-    for (let i = 0; i < 12; i++) {
-        sum += parseInt(code[i]) * (i % 2 === 0 ? 1 : 3);
-    }
-    const checkDigit = (10 - (sum % 10)) % 10;
-    return code + checkDigit;
+    throw new Error('Không thể tạo mã sản phẩm duy nhất.');
 }
 
 // Validate EAN-13 barcode checksum
@@ -17252,32 +17580,8 @@ async function fixInvalidBarcode(productId) {
 }
 
 // Check and fix all product barcodes on startup
-async function validateAllBarcodes() {
-    const mutationToken = beginDataMutation('validateAllBarcodes');
-    if (!mutationToken) return false;
-    try {
-
-    const previousCodes = db.products.map(product => product.code);
-    let fixedCount = 0;
-    db.products.forEach(p => {
-        if (p.code && p.code.length === 13 && !validateEAN13(p.code)) {
-            const oldCode = p.code;
-            p.code = generateEAN13();
-            fixedCount++;
-            console.log(`Regenerated invalid barcode for ${p.name}: ${oldCode} -> ${p.code}`);
-        }
-    });
-    if (fixedCount > 0) {
-        if (!await saveMutationNow(mutationToken)) {
-            db.products.forEach((product, index) => { product.code = previousCodes[index]; });
-            return;
-        }
-        console.log(`Fixed ${fixedCount} invalid barcodes`);
-    }
-
-    } catch (error) { return reportDataMutationFailure(mutationToken, error); }
-    finally { finishDataMutation(mutationToken); }
-}
+// Stored SKU/barcodes are user data. Startup must never replace them.
+async function validateAllBarcodes() { return false; }
 
 // Generate barcode for product modal
 function generateProductBarcode() {
@@ -17428,6 +17732,13 @@ function addScannedToCart() {
     const qty = Math.max(1, parseInt($('scanned-product-qty').value) || 1);
     $('scanned-product-qty').value = qty;
 
+    if (isReturnExchangeMode) {
+        const target = activeReturnCart === 'exchange' ? exchangeItems : returnItems;
+        const existing = target.find(item => sameStoredId(item.id, scannedProduct.id));
+        if (existing) existing.qty += qty; else target.push({ ...scannedProduct, qty });
+        renderReturnExchangeView(); updateReturnExchangeFooter(); saveCurrentTabState();
+        closeModal('scanned-product-modal'); return;
+    }
     // Check if already in cart
     const existingItem = cart.find(i => sameStoredId(i.id, scannedProduct.id));
     const totalQty = (existingItem?.qty || 0) + qty;
@@ -17444,6 +17755,7 @@ function addScannedToCart() {
     }
 
     renderCart();
+    saveCurrentTabState();
     closeModal('scanned-product-modal');
     toast(`Đã thêm ${qty}x ${scannedProduct.name} vào giỏ hàng`, "success", true, "pos.da-them-x-vao-gio-hang");
 
@@ -17537,7 +17849,9 @@ function updateLabelPreview() {
 function printLabel() {
     if (!labelProduct) return;
 
-    const qty = parseInt($('label-quantity').value) || 1;
+    const qty = normalizedLabelQty($('label-quantity').value);
+    $('label-quantity').value = qty;
+    if (!qty) return toast('Chọn số tem lớn hơn 0.', 'warning', true, 'system.loi');
     const size = $('label-size')?.value || $('set-label-size')?.value || '35x22';
     const code = labelProduct.code || '';
     const name = labelProduct.name || 'Sản phẩm';
@@ -17551,13 +17865,10 @@ function printLabel() {
     const showPrice = $('label-show-price')?.checked === true;
 
     // Fixed dimensions for 110mm paper with 3 columns (matching PO batch print)
-    const paperWidthMM = 110;
-    const labelWidthMM = getLabelWidth(size); // 35mm
-    const labelHeightMM = getLabelHeight(size); // 22mm
-    const columnsPerRow = 3;
-    const marginLeftMM = (paperWidthMM - (labelWidthMM * columnsPerRow)) / 2; // ~2.5mm
+    const layout = getLabelPrintLayout(size, $('label-paper-type')?.value === 'individual');
+    if (!layout) return;
+    const { paperWidthMM, labelWidthMM, labelHeightMM, columnsPerRow, marginLeftMM, gapMM, individual } = layout;
 
-    // Generate barcode SVG
     function generateBarcodeSvg(barcodeCode) {
         if (!barcodeCode || typeof JsBarcode !== 'function') return '';
         try {
@@ -17576,7 +17887,7 @@ function printLabel() {
     const priceText = money(price);
 
     let labelsHtml = '';
-    for (let i = 0; i < Math.min(qty, 100); i++) {
+    for (let i = 0; i < normalizedLabelQty(qty); i++) {
         labelsHtml += `<div class="label">
             ${showName ? `<div class="label-name">${safeName}</div>` : ''}
             ${showBarcode ? `<div class="barcode-container">${barcodeHtml}</div>` : ''}
@@ -17605,7 +17916,7 @@ function printLabel() {
     
     /* Page setup for thermal printer */
     @page { 
-        size: ${paperWidthMM}mm auto; 
+        size: ${paperWidthMM}mm ${individual ? labelHeightMM + 'mm' : 'auto'}; 
         margin: 0; 
     }
     
@@ -17626,7 +17937,7 @@ function printLabel() {
         display: grid;
         grid-template-columns: repeat(${columnsPerRow}, ${labelWidthMM}mm);
         grid-auto-rows: ${labelHeightMM}mm;
-        gap: 0;
+        gap: ${gapMM}mm;
     }
     
     /* Each label cell */
@@ -17739,6 +18050,7 @@ function printLabel() {
         .label-container { background: #fff; margin: 0 auto; box-shadow: 0 2px 8px rgba(0,0,0,0.15); }
         .label { border: 1px dashed #ccc; }
     }
+${individual ? '.label-container { display: block !important; margin: 0 !important; padding: 0 !important; } .label { break-after: page; } .label:last-child { break-after: auto; }' : ''}
 </style>
 </head>
 <body>
@@ -17771,7 +18083,7 @@ function printLabel() {
 
         if (printBtn) {
             printBtn.onclick = function () {
-                printIframe.contentWindow.print();
+                void printPreviewDocument(printIframe, 'label', { widthMm: paperWidthMM, ...(individual ? { heightMm: labelHeightMM } : {}) });
             };
         }
         if (closeBtn) {
@@ -17970,21 +18282,6 @@ editP = function (id) {
     }
 };
 
-// Override saveProd to auto-generate barcode for new products
-const originalSaveProd = saveProd;
-saveProd = function () {
-    const id = $('p-id').value;
-    let code = $('p-code').value.trim();
-
-    // If new product and no code, generate one
-    if (!id && !code) {
-        code = generateEAN13();
-        $('p-code').value = code;
-    }
-
-    return originalSaveProd();
-};
-
 // ═══════════════════════════════════════════════════════════════════════════
 // HELP SECTION FUNCTIONS
 // ═══════════════════════════════════════════════════════════════════════════
@@ -18089,7 +18386,7 @@ function capturePurchaseOrderFormState() {
 
 function isStockHistoryForPurchaseOrder(entry, purchaseOrder) {
     if (!entry || !purchaseOrder) return false;
-    if (entry.purchaseOrderId && sameStoredId(entry.purchaseOrderId, purchaseOrder.id)) return true;
+    if (entry.purchaseOrderId != null) return sameStoredId(entry.purchaseOrderId, purchaseOrder.id);
     return [
         `Đơn nhập: ${purchaseOrder.code}`,
         `Sửa đơn nhập: ${purchaseOrder.code}`,
@@ -18358,7 +18655,8 @@ function removeFromPO(index) {
 // Update selling price for PO item
 function updatePOItemSellPrice(index, priceStr) {
     if (index < 0 || index >= currentPOItems.length) return;
-    const price = parseInt(priceStr.replace(/[.,\s]/g, '')) || 0;
+    const price = parseNonNegativeMoneyInput(priceStr);
+    if (price === null) { renderPOItems(); return toast('Giá bán không hợp lệ.', 'error', true, 'system.loi'); }
     currentPOItems[index].sellPrice = price;
     // Note: sellPrice doesn't affect total, it's just for updating product price later
 }
@@ -18469,7 +18767,8 @@ async function saveQuickEditProduct() {
     if (idx === -1) return toast("Không tìm thấy sản phẩm!", "error", true, "system.khong-tim-thay-san-pham");
 
     const name = $('qe-name').value.trim();
-    const newStock = parseNonNegativeStock($('qe-stock').value);
+    const stockInput = Number($('qe-stock').value);
+    const newStock = String($('qe-stock').value).trim() !== '' && stockInput === Number(db.products[idx].stock) ? stockInput : parseNonNegativeStock($('qe-stock').value);
     const unit = $('qe-unit').value.trim();
     const price = parseInt(($('qe-price').value || '0').replace(/\D/g, '')) || 0;
     const cost = parseInt(($('qe-cost').value || '0').replace(/\D/g, '')) || 0;
@@ -18484,7 +18783,7 @@ async function saveQuickEditProduct() {
     const poItemsBeforeEdit = currentPOItems.map(item => ({ ...item }));
 
     const p = db.products[idx];
-    const oldStock = window._qeOldStock || 0;
+    const oldStock = toFiniteNumber(p.stock), oldCost = toFiniteNumber(p.cost), oldPrice = toFiniteNumber(p.price);
 
     // Update product
     p.name = name;
@@ -18517,8 +18816,8 @@ async function saveQuickEditProduct() {
         if (sameStoredId(item.productId, p.id)) {
             item.productName = p.name;
             item.productCode = p.code || '';
-            item.sellPrice = p.price;       // sync giá bán
-            item.price = p.cost;            // sync giá nhập
+            if (item.sellPrice === undefined || Number(item.sellPrice) === oldPrice) item.sellPrice = p.price;
+            if (Number(item.price) === oldCost) item.price = p.cost;
             item.total = item.qty * item.price; // recalculate thành tiền
         }
     });
@@ -18757,7 +19056,7 @@ function renderPOHistory() {
                 <!-- Action buttons at TOP for easy access -->
                 <div class="po-history-card-actions">
                     ${canManage ? `<button class="btn btn-sm btn-secondary" onclick="event.stopPropagation();openBatchLabelSelector(${poIdJs})">🏷️ In tem</button>
-                    <button class="btn btn-sm po-payment-button" onclick="event.stopPropagation();markPOAsPaid(${poIdJs})">💰 Đánh dấu TT</button>
+                    <button class="btn btn-sm po-payment-button" onclick="event.stopPropagation();markPOAsPaid(${poIdJs})">💰 ${po.isPaid ? 'Chuyển sang còn nợ' : 'Đánh dấu đã thanh toán'}</button>
                     <button class="btn btn-sm btn-secondary" onclick="event.stopPropagation();editPurchaseOrder(${poIdJs})">✏️ Sửa</button>` : ''}
                     <button class="btn btn-sm btn-primary" onclick="event.stopPropagation();viewPurchaseOrder(${poIdJs})">📄 Xem chi tiết</button>
                 </div>
@@ -18983,6 +19282,8 @@ function viewPurchaseOrder(poId) {
     const d = new Date(po.date);
     const dateStr = `${d.getDate()}/${d.getMonth() + 1}/${d.getFullYear()} ${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`;
 
+    const canManage = canMutateManagement();
+    $('po-view-modal')?.querySelectorAll('[data-management-mutation]').forEach(button => { button.hidden = !canManage; });
     const content = $('po-view-content');
     content.innerHTML = `
         <div class="po-header-info po-view-header-info">
@@ -19004,7 +19305,7 @@ function viewPurchaseOrder(poId) {
             </div>
         </div>
         
-        <div class="po-view-edit-hint">
+        <div class="po-view-edit-hint" ${canManage ? '' : 'hidden'}>
             Giá nhập có thể chỉnh sửa; nhấn Enter hoặc Tab để lưu. Giá vốn sản phẩm được cập nhật tự động.
         </div>
         
@@ -19032,9 +19333,9 @@ function viewPurchaseOrder(poId) {
                                 <input type="text" 
                                     id="po-item-price-${idx}" 
                                     value="${escapeAttr(toFiniteNumber(item.price).toLocaleString('vi-VN'))}" 
-                                    class="po-view-price-input"
+                                    class="po-view-price-input" ${canManage ? '' : 'disabled'}
                                     oninput="formatMoneyInput(this)"
-                                    onchange="updatePOItemPrice(${poIdJs}, ${idx}, this.value)"
+                                    onchange="updatePOItemPrice(${poIdJs}, ${idx}, this.value, this)"
                                     onkeydown="if(event.key==='Enter'){this.blur();}"
                                     onfocus="this.select()">
                             </td>
@@ -19070,7 +19371,7 @@ function viewPurchaseOrder(poId) {
 }
 
 // Update price for a PO item and sync with product cost
-async function updatePOItemPrice(poId, itemIndex, newPriceStr) {
+async function updatePOItemPrice(poId, itemIndex, newPriceStr, input = null) {
     const mutationToken = beginDataMutation('updatePOItemPrice');
     if (!mutationToken) return false;
     try {
@@ -19079,11 +19380,17 @@ async function updatePOItemPrice(poId, itemIndex, newPriceStr) {
     const po = (db.purchaseOrders || []).find(o => sameStoredId(o.id, poId));
     if (!po) return;
 
-    const newPrice = parseInt(newPriceStr.replace(/\D/g, '')) || 0;
+    const newPrice = parseNonNegativeMoneyInput(newPriceStr);
     const item = po.items[itemIndex];
     if (!item) return;
 
     const oldPrice = item.price;
+    if (newPrice === null) { if (input) input.value = oldPrice; return toast('Giá nhập không hợp lệ.', 'error', true, 'system.loi'); }
+    const linked = db.stockHistory.filter(entry => isStockHistoryForPurchaseOrder(entry, po) && sameStoredId(entry.productId, item.productId));
+    if (linked.length !== 1 || po.items.filter(line => sameStoredId(line.productId, item.productId)).length !== 1 || Number(linked[0].qty) !== Number(item.qty)) {
+        if (input) input.value = oldPrice;
+        return toast('Lịch sử kho chưa đủ liên kết. Mở Sửa đơn nhập để cập nhật đồng bộ.', 'warning', true, 'system.loi');
+    }
     if (oldPrice === newPrice) return; // No change
     const inventoryCommit = beginInventoryCommit();
     if (!inventoryCommit) return;
@@ -19091,6 +19398,7 @@ async function updatePOItemPrice(poId, itemIndex, newPriceStr) {
     // Update PO item
     item.price = newPrice;
     item.total = newPrice * item.qty;
+    linked[0].price = newPrice; linked[0].total = item.total;
 
     // Recalculate PO totals
     po.totalAmount = po.items.reduce((sum, i) => sum + toFiniteNumber(i.total), 0);
@@ -19102,7 +19410,8 @@ async function updatePOItemPrice(poId, itemIndex, newPriceStr) {
         logActivity('Cập nhật giá vốn', `${product.name}: ${money(oldPrice)} → ${money(newPrice)}`);
     }
 
-    if (!await saveInventoryCommit(inventoryCommit)) return;
+    if (!await saveInventoryCommit(inventoryCommit)) { if (input) input.value = oldPrice; return; }
+    renderSuppliers(); renderPOHistory(); renderInventory(); renderStockHistory();
     const totalEl = $(`po-item-total-${itemIndex}`);
     if (totalEl) totalEl.innerText = money(item.total);
     const poTotalEl = $('po-view-total');
@@ -19382,7 +19691,8 @@ function openEditInvoice(invoiceId) {
                     <!-- Customer Info -->
                     <div class="mb-2">
                         <label class="label">Khách hàng</label>
-                        <select id="edit-inv-cust" class="input" style="width:100%">
+                        <select id="edit-inv-cust" class="input" style="width:100%" ${toFiniteNumber(invoice.pointsUsed) > 0 ? 'disabled' : ''}>
+                            ${invoice.custId != null && !db.custs.some(c => sameStoredId(c.id, invoice.custId)) ? `<option value="${escapeAttr(String(invoice.custId))}" selected>${escapeHtml(invoice.cust || 'Khách đã xóa')}</option>` : ''}
                             ${db.custs.map(c => `<option value="${escapeAttr(String(c.id ?? ''))}" ${sameStoredId(c.id, invoice.custId) || (invoice.custId == null && c.name === invoice.cust) ? 'selected' : ''}>${escapeHtml(c.name)}</option>`).join('')}
                         </select>
                     </div>
@@ -19431,6 +19741,9 @@ function openEditInvoice(invoiceId) {
                     <div class="edit-invoice-totals">
                         <div class="d-flex justify-between mb-1"><span>Tạm tính:</span><span id="edit-inv-subtotal">0 ₫</span></div>
                         <div class="d-flex justify-between mb-1"><span>Giảm giá:</span><span id="edit-inv-disc-display">0 ₫</span></div>
+                        <label class="label" for="edit-inv-given">Tiền khách thực nhận</label>
+                        <input id="edit-inv-given" class="input" inputmode="numeric" value="${escapeAttr(String(invoice.given ?? ''))}" oninput="recalcEditInvoice()">
+                        <div class="d-flex justify-between"><span>Tiền thừa:</span><span id="edit-inv-change">0 ₫</span></div>
                         <div class="d-flex justify-between edit-invoice-total-main">
                             <span>Tổng cộng:</span><span id="edit-inv-total">0 ₫</span>
                         </div>
@@ -19520,7 +19833,7 @@ function addProductToEditInvoice() {
 function getEditedInvoiceTotals(invoice) {
     const subtotal = editingInvoiceItems.reduce((sum, item) => sum +
         (item.lineTotal !== undefined ? Number(item.lineTotal) : Math.round(Number(item.qty) * Number(item.price))), 0);
-    const discount = parseVN($('edit-inv-discount')?.value);
+    const discount = parseNonNegativeMoneyInput(($('edit-inv-discount')?.value || '').trim() || '0');
     const financialChange = !invoice ||
         JSON.stringify(editingInvoiceItems.map(item => normalizeStoredLineNumbers(item))) !== JSON.stringify(invoice.items.map(item => normalizeStoredLineNumbers(item))) ||
         discount !== toFiniteNumber(invoice.discount) ||
@@ -19537,6 +19850,7 @@ function recalcEditInvoice() {
     if ($('edit-inv-subtotal')) $('edit-inv-subtotal').innerText = money(subtotal);
     if ($('edit-inv-disc-display')) $('edit-inv-disc-display').innerText = money(discount);
     if ($('edit-inv-total')) $('edit-inv-total').innerText = money(total);
+    if ($('edit-inv-change')) $('edit-inv-change').innerText = money(Math.max(0, parseVN($('edit-inv-given')?.value || '0') - total));
 }
 
 async function saveEditInvoice() {
@@ -19563,6 +19877,19 @@ async function saveEditInvoice() {
     }
     editingInvoiceItems = editingInvoiceItems.map(item => normalizeStoredLineNumbers(item));
     const { subtotal: newSubtotal, discount: newDiscount, total: newTotal, financialChange } = getEditedInvoiceTotals(invoice);
+    const requestedCustomerId = $('edit-inv-cust')?.value || 1;
+    if (toFiniteNumber(invoice.pointsUsed) > 0 && !sameStoredId(requestedCustomerId, invoice.custId ?? 1)) {
+        return toast('Không thể đổi khách trên hóa đơn đã sử dụng điểm.', 'warning', true, 'system.loi');
+    }
+    if (!Number.isFinite(newDiscount) || newDiscount < 0 || (financialChange && newDiscount > newSubtotal)) {
+        return toast('Chiết khấu không hợp lệ.', 'error', true, 'system.loi');
+    }
+    const givenField = $('edit-inv-given');
+    const givenChanged = givenField && String(givenField.value).replace(/[.,\s]/g, '') !== String(invoice.given ?? '');
+    const newGiven = givenField ? parseNonNegativeMoneyInput(givenField.value) : toFiniteNumber(invoice.given);
+    if ((financialChange || givenChanged) && (!Number.isFinite(newGiven) || newGiven < newTotal || String(givenField?.value ?? invoice.given ?? '').trim() === '')) {
+        return toast('Nhập tiền thực nhận đủ thanh toán tổng mới.', 'warning', true, 'system.loi');
+    }
     if (financialChange && toFiniteNumber(invoice.pointsUsed) > 0 && !isFiniteStoredLineNumber(invoice.pointsValue)) {
         return toast('Hóa đơn thiếu giá trị điểm đã sử dụng; không thể sửa dữ liệu tiền.', 'warning', true, "history.hoa-don-thieu-gia-tri-diem-da-su-dung-khong");
     }
@@ -19580,7 +19907,7 @@ async function saveEditInvoice() {
     for (const productId of new Set([...Object.keys(oldQtyByProduct), ...Object.keys(newQtyByProduct)])) {
         const p = db.products.find(x => sameStoredId(x.id, productId));
         const additionalQty = (newQtyByProduct[productId] || 0) - (oldQtyByProduct[productId] || 0);
-        if (p && additionalQty > p.stock) {
+        if (p && additionalQty > 0 && additionalQty > p.stock) {
             return toast(`Kho "${p.name}" chỉ còn ${formatQty(p.stock)}, không đủ thêm ${formatQty(additionalQty)}.`, "error", true, "history.kho-chi-con-khong-du-them");
         }
     }
@@ -19600,9 +19927,9 @@ async function saveEditInvoice() {
     // Update invoice
 
     const selectedCustomerOption = db.custs.find(c => sameStoredId(c.id, $('edit-inv-cust')?.value));
-    const selectedCustomerId = selectedCustomerOption && !sameStoredId(selectedCustomerOption.id, 1)
-        ? selectedCustomerOption.id
-        : null;
+    const selectedCustomerId = selectedCustomerOption
+        ? (sameStoredId(selectedCustomerOption.id, 1) ? null : selectedCustomerOption.id)
+        : (sameStoredId(requestedCustomerId, invoice.custId) ? invoice.custId : null);
     const selectedCustomer = selectedCustomerId != null ? selectedCustomerOption : null;
 
     // Recalculate customer points and totalBuy based on old vs new invoice/customer
@@ -19659,6 +19986,7 @@ async function saveEditInvoice() {
     invoice.subtotal = newSubtotal;
     invoice.discount = newDiscount;
     invoice.total = newTotal;
+    if (financialChange || givenChanged) { invoice.given = newGiven; invoice.change = newGiven - newTotal; }
     invoice.note = $('edit-inv-note')?.value || '';
     invoice.editedAt = getAppDate().toISOString();
 
@@ -19682,6 +20010,7 @@ let editingPOId = null;
 let editingPODateValue = null;
 
 async function editPurchaseOrder(poId) {
+    if (!canMutateManagement()) return false;
     const po = (db.purchaseOrders || []).find(o => sameStoredId(o.id, poId));
     if (!po) return toast("Không tìm thấy đơn nhập!", "error", true, "system.khong-tim-thay-don-nhap");
     if (blockIncompletePurchaseOrderMutation(po)) return;
@@ -19699,6 +20028,7 @@ async function editPurchaseOrder(poId) {
     // Populate suppliers
     const supSel = $('po-supplier');
     supSel.innerHTML = '<option value="">-- Chọn NCC --</option>' +
+        (po.supplierId != null && !(db.suppliers || []).some(s => sameStoredId(s.id, po.supplierId)) ? `<option value="${escapeAttr(String(po.supplierId))}" selected>${escapeHtml(po.supplierName || 'NCC đã xóa')}</option>` : '') +
         (db.suppliers || []).map(s => `<option value="${escapeAttr(String(s.id ?? ''))}" ${sameStoredId(s.id, po.supplierId) ? 'selected' : ''}>${escapeHtml(s.name)}</option>`).join('');
 
     $('po-note').value = po.note || '';
@@ -19732,16 +20062,17 @@ savePurchaseOrder = async function () {
         return toast(`Mã đơn nhập "${poCode}" đã tồn tại!`, "error", true, "system.ma-don-nhap-da-ton-tai");
     }
 
-    const editingPOIndex = editingPOId
+    const editingPOIndex = editingPOId != null
         ? db.purchaseOrders.findIndex(o => sameStoredId(o.id, editingPOId))
         : -1;
-    if (editingPOId && editingPOIndex === -1) return toast("Không tìm thấy đơn!", "error", true, "system.khong-tim-thay-don");
+    if (editingPOId != null && editingPOIndex === -1) return toast("Không tìm thấy đơn!", "error", true, "system.khong-tim-thay-don");
     const editingPO = editingPOIndex >= 0 ? db.purchaseOrders[editingPOIndex] : null;
     if (blockIncompletePurchaseOrderMutation(editingPO)) return;
     const dateValue = $('po-date').value;
     const keepOriginalDate = editingPO && sameStoredId(editingPODateValue?.id, editingPO.id) && dateValue === editingPODateValue.formValue;
     if (dateValue && !keepOriginalDate && Number.isNaN(new Date(dateValue).getTime())) return toast('Ngày đơn nhập không hợp lệ.', 'error', true, "system.ngay-don-nhap-khong-hop-le");
     const poDate = keepOriginalDate ? editingPODateValue.timestamp : dateValue ? new Date(dateValue).toISOString() : editingPO?.date || getAppDate().toISOString();
+    if (currentPOItems.some(item => !isFiniteStoredLineNumber(item.qty) || Number(item.qty) <= 0 || !isFiniteStoredLineNumber(item.price) || Number(item.price) < 0 || (item.sellPrice !== undefined && (!isFiniteStoredLineNumber(item.sellPrice) || Number(item.sellPrice) < 0)))) return toast('Số lượng hoặc giá đơn nhập không hợp lệ.', 'error', true, 'system.loi');
     currentPOItems = currentPOItems.map(item => normalizeStoredLineNumbers(item, PURCHASE_ORDER_LINE_NUMERIC_FIELDS));
 
     const inventoryCommit = beginInventoryCommit();
@@ -19762,7 +20093,7 @@ savePurchaseOrder = async function () {
     const isPaid = $('po-is-paid')?.checked || false;
     let successMessage;
 
-    if (editingPOId) {
+    if (editingPOId != null) {
         // EDITING EXISTING PO
         const poIndex = editingPOIndex;
         const oldPO = editingPO;
@@ -19779,14 +20110,14 @@ savePurchaseOrder = async function () {
             ...oldPO,
             code: poCode,
             date: poDate,
-            supplierId: supplierId ? (supplier?.id ?? null) : null,
-            supplierName: supplier?.name || 'Không xác định',
+            supplierId: supplier ? supplier.id : sameStoredId(supplierId, oldPO.supplierId) ? oldPO.supplierId : null,
+            supplierName: supplier?.name || (sameStoredId(supplierId, oldPO.supplierId) ? oldPO.supplierName : 'Không xác định'),
             items: currentPOItems.map(i => ({ ...i })),
             totalQty: totalQty,
             totalAmount: totalAmount,
             note: $('po-note').value,
             isPaid: isPaid,
-            paidDate: isPaid ? getAppDate().toISOString() : null,
+            paidDate: isPaid ? (oldPO.isPaid ? oldPO.paidDate ?? null : getAppDate().toISOString()) : null,
             updatedAt: getAppDate().toISOString()
         };
 
@@ -19920,16 +20251,13 @@ function printBatchLabelsForPO(poId) {
     if (products.length === 0) return toast("Không có sản phẩm để in tem!", "warning", true, "reports.khong-co-san-pham-de-in-tem");
 
     // Calculate total labels and show confirmation
-    const totalLabelsPreview = products.reduce((sum, p) => sum + Math.min(p.labelQty, 100), 0);
+    const totalLabelsPreview = products.reduce((sum, p) => sum + normalizedLabelQty(p.labelQty), 0);
     toast(`🏷️ Đang chuẩn bị in ${totalLabelsPreview} tem cho ${products.length} sản phẩm...`, "info", true, "reports.dang-chuan-bi-in-tem-cho-san-pham");
 
     // Fixed dimensions for 110mm paper with 3 columns of 35x22mm labels
-    const paperWidthMM = 110;
-    const labelWidthMM = 35;
-    const labelHeightMM = 22;
-    const columnsPerRow = 3;
-    const totalLabelsWidthMM = labelWidthMM * columnsPerRow; // 105mm
-    const marginLeftMM = (paperWidthMM - totalLabelsWidthMM) / 2; // 2.5mm each side
+    const layout = getLabelPrintLayout();
+    if (!layout) return;
+    const { paperWidthMM, labelWidthMM, labelHeightMM, columnsPerRow, marginLeftMM, gapMM, individual } = layout;
 
     function generateBarcodeSvg(code) {
         if (!code || typeof JsBarcode !== 'function') return '';
@@ -19956,7 +20284,7 @@ function printBatchLabelsForPO(poId) {
         const priceText = money(p.price);
         const barcodeHtml = code ? generateBarcodeSvg(code) : '<div class="no-barcode">Không có mã</div>';
 
-        for (let i = 0; i < Math.min(p.labelQty, 100); i++) {
+        for (let i = 0; i < normalizedLabelQty(p.labelQty); i++) {
             labelsHtml += `<div class="label">
                 <div class="label-name">${safeName}</div>
                 <div class="barcode-container">${barcodeHtml}</div>
@@ -19966,7 +20294,7 @@ function printBatchLabelsForPO(poId) {
         }
     });
 
-    const totalLabels = products.reduce((a, b) => a + Math.min(b.labelQty, 100), 0);
+    const totalLabels = products.reduce((a, b) => a + normalizedLabelQty(b.labelQty), 0);
 
     // Use iframe approach for Electron compatibility instead of window.open()
     let printIframe = document.getElementById('label-print-iframe');
@@ -19990,7 +20318,7 @@ function printBatchLabelsForPO(poId) {
         
         /* Page setup for thermal printer */
         @page { 
-            size: ${paperWidthMM}mm auto; 
+            size: ${paperWidthMM}mm ${individual ? labelHeightMM + 'mm' : 'auto'}; 
             margin: 0; 
         }
         
@@ -20011,7 +20339,7 @@ function printBatchLabelsForPO(poId) {
             display: grid;
             grid-template-columns: repeat(${columnsPerRow}, ${labelWidthMM}mm);
             grid-auto-rows: ${labelHeightMM}mm;
-            gap: 0;
+            gap: ${gapMM}mm;
         }
         
         /* Each label cell */
@@ -20117,7 +20445,8 @@ function printBatchLabelsForPO(poId) {
             .label-container { background: white; box-shadow: 0 2px 10px rgba(0,0,0,0.1); margin: 10px auto; } 
             .label { border: 1px dashed #ccc; } 
         }
-    </style>
+    ${individual ? '.label-container { display: block !important; margin: 0 !important; padding: 0 !important; } .label { break-after: page; } .label:last-child { break-after: auto; }' : ''}
+</style>
 </head>
 <body>
     <div class="preview-controls">
@@ -20146,7 +20475,7 @@ function printBatchLabelsForPO(poId) {
 
         if (printBtn) {
             printBtn.onclick = function () {
-                printIframe.contentWindow.print();
+                void printPreviewDocument(printIframe, 'label', { widthMm: paperWidthMM, ...(individual ? { heightMm: labelHeightMM } : {}) });
             };
         }
         if (closeBtn) {
@@ -20180,9 +20509,11 @@ async function markPOAsPaid(poId) {
     po.isPaid = !po.isPaid;
     po.paidDate = po.isPaid ? getAppDate().toISOString() : null;
 
+    logActivity('Thanh toán đơn nhập', `${po.code} - ${po.isPaid ? 'Đã thanh toán' : 'Chưa thanh toán'}`);
     if (!await saveInventoryCommit(inventoryCommit)) return;
     renderPOHistory();
-    viewPurchaseOrder(poId);
+    renderSuppliers();
+    if ($('po-view-modal')?.classList.contains('active')) viewPurchaseOrder(poId);
 
     toast(po.isPaid ? "Đã đánh dấu ĐÃ THANH TOÁN!" : "Đã đánh dấu CHƯA THANH TOÁN!", po.isPaid ? "success" : "warning", true, "purchase.da-danh-dau-da-thanh-toan-da-danh-dau-chua");
 
@@ -20395,7 +20726,7 @@ async function saveCartAsDraft(tabId = activeTabId) {
         customer: tab.cust ? { ...tab.cust } : null,
         discount: tab.discount || 0,
         discountType: tab.discountType || 'amount',
-        savedAt: getAppDate().toISOString()
+        savedAt: getAppDate().toISOString(), payment: tab.payment && { ...tab.payment }
     };
 
     const originalDrafts = (db.drafts.invoices || []).slice();
@@ -20462,7 +20793,7 @@ function loadCartFromDraft(draftId) {
         toast('Không thể tải nháp vì các sản phẩm không còn tồn tại.', 'error', true, "pos.khong-the-tai-nhap-vi-cac-san-pham-khong-con");
         return false;
     }
-    if (cart.length > 0) createNewInvoiceTab();
+    if (cart.length > 0 || isReturnExchangeMode || isReturnMode()) createNewInvoiceTab();
 
     cart = draftCart;
     const savedCustomer = data.customer;
@@ -20470,8 +20801,12 @@ function loadCartFromDraft(draftId) {
     if ($('cart-discount')) $('cart-discount').value = data.discount || 0;
     if ($('discount-type')) $('discount-type').value = data.discountType || 'amount';
     if ($('cart-cust')) $('cart-cust').value = cust?.name || '';
-    saveCurrentTabState();
     const tab = invoiceTabs.find(item => item.id === activeTabId);
+    tab.cart = cart.map(item => ({ ...item })); tab.cust = cust;
+    tab.discount = data.discount || 0; tab.discountType = data.discountType || 'amount';
+    tab.payment = { ...(data.payment || {}) };
+    loadTabState(activeTabId);
+    saveCurrentTabState();
     markInvoiceTabSaved(tab, draftId);
 
     renderCart();
@@ -20513,6 +20848,27 @@ function openInvoiceDraftsModal() {
 }
 
 // Render drafts in standalone modal
+function getDraftDisplayTotal(data) {
+    const customer = (db.custs || []).find(record => sameStoredId(record.id, data.customer?.id)) || null;
+    const items = (data.items || []).map(item => {
+        const total = item.customLineTotal ?? item.lineTotal ?? item.total;
+        return { ...item, price: toFiniteNumber(item.price), qty: toFiniteNumber(item.qty),
+            customPrice: item.customPrice == null ? undefined : toFiniteNumber(item.customPrice),
+            customLineTotal: total == null ? undefined : toFiniteNumber(total) };
+    });
+    const subtotal = getCartSubtotalValue(items, customer);
+    const input = Math.max(0, toFiniteNumber(data.discount));
+    const discount = data.discountType === 'percent' ? Math.round(subtotal * Math.min(100, input) / 100) : Math.min(subtotal, input);
+    let payable = Math.max(0, subtotal - discount);
+    if (db.settings.pointsEnabled !== false && data.payment?.usePoints && data.customer?.id != null && !sameStoredId(data.customer.id, 1)) {
+        const customer = (db.custs || []).find(record => sameStoredId(record.id, data.customer.id));
+        const value = toFiniteNumber(db.settings.pointsValue) > 0 ? Number(db.settings.pointsValue) : 1000;
+        const points = Math.max(0, Math.min(Math.trunc(toFiniteNumber(data.payment.points)), Math.trunc(toFiniteNumber(customer?.points)), Math.floor(payable / value)));
+        payable -= points * value;
+    }
+    return Math.round(payable / 1000) * 1000;
+}
+
 function renderDraftsModalList() {
     const drafts = db.drafts?.invoices || [];
     const container = $('drafts-modal-list');
@@ -20526,6 +20882,7 @@ function renderDraftsModalList() {
 
     container.innerHTML = drafts.map((d, index) => {
         const items = d.data?.items || [];
+        const customer = (db.custs || []).find(record => sameStoredId(record.id, d.data?.customer?.id)) || null;
         const draftIdAttr = escapeAttr(String(d.id ?? ''));
         const draftIdJs = escapeJsArgument(d.id);
         const itemsHtml = items.length > 0 ? items.map((item, i) => `
@@ -20536,7 +20893,7 @@ function renderDraftsModalList() {
                 </div>
                 <div style="display:flex;gap:12px;color:var(--text-muted);">
                     <span>SL: <strong style="color:var(--primary);">${formatQty(toFiniteNumber(item.qty))}</strong></span>
-                    <span>Giá: <strong>${money(toFiniteNumber(item.price))}</strong></span>
+                    <span>Giá: <strong>${money(toFiniteNumber(item.customPrice ?? getEffectivePrice(db.products.find(product => sameStoredId(product.id, item.id)) || item, item.qty, customer).price))}</strong></span>
                 </div>
             </div>
         `).join('') : '<div style="padding:8px;color:var(--text-muted);font-size:12px;font-style:italic;">Không có sản phẩm</div>';
@@ -20566,7 +20923,7 @@ function renderDraftsModalList() {
                     ${itemsHtml}
                     <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border-light);display:flex;justify-content:space-between;font-size:13px;">
                         <span style="font-weight:600;">Tổng tiền:</span>
-                        <span style="font-weight:700;color:var(--primary);">${money(items.reduce((a, b) => a + (b.total || b.price * b.qty || 0), 0))}</span>
+                        <span style="font-weight:700;color:var(--primary);">${money(getDraftDisplayTotal(d.data || {}))}</span>
                     </div>
                 </div>
             </div>
@@ -20631,7 +20988,7 @@ function openBatchLabelSelector(poId) {
             code: p?.code || '',
             price: p?.price || 0,
             origQty: qty,
-            labelQty: qty,
+            labelQty: normalizedLabelQty(qty),
             selected: true
         };
     });
@@ -20659,12 +21016,13 @@ function renderBatchLabelItems() {
             <div style="display:flex;align-items:center;gap:8px;">
                 <span style="font-size:12px;color:var(--text-muted);">Số tem:</span>
                 <input type="number" value="${escapeAttr(String(toFiniteNumber(item.labelQty)))}" min="0" max="100" 
-                    onchange="updateLabelQty(${idx}, this.value)"
+                    onchange="updateLabelQty(${idx}, this.value, this)"
                     style="width:65px;text-align:center;padding:6px;border-radius:var(--radius-sm);border:1px solid var(--border-light);font-weight:600;">
                 <span style="font-size:11px;color:var(--text-muted);">/ ${item.origQty}</span>
             </div>
         </div>
     `).join('');
+    updateBatchLabelCount();
 }
 
 // Toggle single label item
@@ -20682,8 +21040,11 @@ function toggleAllLabelItems(checked) {
 }
 
 // Update label quantity
-function updateLabelQty(idx, qty) {
-    batchLabelItems[idx].labelQty = Math.max(0, Math.min(100, parseInt(qty) || 0));
+function updateLabelQty(idx, qty, input = null) {
+    if (!batchLabelItems[idx]) return;
+    batchLabelItems[idx].labelQty = normalizedLabelQty(qty);
+    if (input) input.value = batchLabelItems[idx].labelQty;
+    updateBatchLabelCount();
 }
 
 // Print selected labels
@@ -20710,12 +21071,9 @@ function printBatchLabelsWithCustomQty(products, poId) {
     const poCode = po?.code || 'Batch';
 
     // Fixed dimensions for 110mm paper with 3 columns of 35x22mm labels
-    const paperWidthMM = 110;
-    const labelWidthMM = 35;
-    const labelHeightMM = 22;
-    const columnsPerRow = 3;
-    const totalLabelsWidthMM = labelWidthMM * columnsPerRow; // 105mm
-    const marginLeftMM = (paperWidthMM - totalLabelsWidthMM) / 2; // 2.5mm each side
+    const layout = getLabelPrintLayout();
+    if (!layout) return;
+    const { paperWidthMM, labelWidthMM, labelHeightMM, columnsPerRow, marginLeftMM, gapMM, individual } = layout;
 
     function generateBarcodeSvg(code) {
         if (!code || typeof JsBarcode !== 'function') return '';
@@ -20739,7 +21097,7 @@ function printBatchLabelsWithCustomQty(products, poId) {
         const priceText = money(p.price);
         const barcodeHtml = code ? generateBarcodeSvg(code) : '<div class="no-barcode">Không có mã</div>';
 
-        for (let i = 0; i < Math.min(p.labelQty, 100); i++) {
+        for (let i = 0; i < normalizedLabelQty(p.labelQty); i++) {
             labelsHtml += `<div class="label">
                 <div class="label-name">${safeName}</div>
                 <div class="barcode-container">${barcodeHtml}</div>
@@ -20749,7 +21107,7 @@ function printBatchLabelsWithCustomQty(products, poId) {
         }
     });
 
-    const totalLabels = products.reduce((a, b) => a + Math.min(b.labelQty, 100), 0);
+    const totalLabels = products.reduce((a, b) => a + normalizedLabelQty(b.labelQty), 0);
 
     // Use iframe approach for Electron compatibility instead of window.open()
     let printIframe = document.getElementById('label-print-iframe');
@@ -20771,7 +21129,7 @@ function printBatchLabelsWithCustomQty(products, poId) {
     
     /* Page setup for thermal printer */
     @page { 
-        size: ${paperWidthMM}mm auto; 
+        size: ${paperWidthMM}mm ${individual ? labelHeightMM + 'mm' : 'auto'}; 
         margin: 0; 
     }
     
@@ -20792,7 +21150,7 @@ function printBatchLabelsWithCustomQty(products, poId) {
         display: grid;
         grid-template-columns: repeat(${columnsPerRow}, ${labelWidthMM}mm);
         grid-auto-rows: ${labelHeightMM}mm;
-        gap: 0;
+        gap: ${gapMM}mm;
     }
     
     /* Each label cell */
@@ -20898,6 +21256,7 @@ function printBatchLabelsWithCustomQty(products, poId) {
         .label-container { background: white; box-shadow: 0 2px 10px rgba(0,0,0,0.1); margin: 10px auto; } 
         .label { border: 1px dashed #ccc; } 
     }
+${individual ? '.label-container { display: block !important; margin: 0 !important; padding: 0 !important; } .label { break-after: page; } .label:last-child { break-after: auto; }' : ''}
 </style>
 </head>
 <body>
@@ -20923,7 +21282,7 @@ function printBatchLabelsWithCustomQty(products, poId) {
         const closeBtn = iframeDoc.getElementById('close-btn');
 
         if (printBtn) {
-            printBtn.onclick = function () { printIframe.contentWindow.print(); };
+            printBtn.onclick = function () { void printPreviewDocument(printIframe, 'label', { widthMm: paperWidthMM, ...(individual ? { heightMm: labelHeightMM } : {}) }); };
         }
         if (closeBtn) {
             closeBtn.onclick = function () { printIframe.style.display = 'none'; };
@@ -20950,21 +21309,22 @@ function initInvoiceTabs() {
 }
 
 // Add Ctrl+T shortcut for new tab
-document.addEventListener('keydown', function (e) {
-    if (!isAuthenticated) return;
+function handleInvoiceTabShortcut(e) {
+    if (!isAuthenticated || e.defaultPrevented || !isViewActive('pos-view') || getActiveInvoicePreview() || getTopActiveModal() || e.isComposing) return;
     if (matchesShortcut(db.settings?.shortcuts?.tabNew || 'Ctrl+T', e)) {
         e.preventDefault();
         createNewInvoiceTab();
     }
     // Ctrl+1-9 to switch tabs
-    if (e.ctrlKey && e.key >= '1' && e.key <= '9') {
+    if (e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey && e.key >= '1' && e.key <= '9') {
         const index = parseInt(e.key) - 1;
         if (index < invoiceTabs.length) {
             e.preventDefault();
             switchTab(invoiceTabs[index].id);
         }
     }
-});
+}
+document.addEventListener('keydown', handleInvoiceTabShortcut);
 
 // Invoice tabs - initialized in consolidated DOMContentLoaded
 
@@ -20999,6 +21359,7 @@ function handleKeyboardNav(e) {
 
     const shortcuts = db.settings?.shortcuts || {};
     const key = e.key;
+    if (!isViewActive('pos-view') && ['clear','pay','customer','discount','note','save','category'].some(action => matchesShortcut(shortcuts[action] || defaultShortcuts[action]?.key, e))) return;
 
     // Search shortcut (default: F1)
     if (matchesShortcut(shortcuts.search || 'F1', e)) {
@@ -21062,11 +21423,7 @@ function handleKeyboardNav(e) {
     // Note shortcut (default: F7)
     if (matchesShortcut(shortcuts.note || 'F7', e)) {
         e.preventDefault();
-        const noteVal = prompt('Ghi chú đơn hàng:', window.orderNote || '');
-        if (noteVal !== null) {
-            window.orderNote = noteVal;
-            toast('Đã thêm ghi chú', 'success', true, "pos.da-them-ghi-chu");
-        }
+        openOrderNoteModal();
         return;
     }
 
@@ -21255,21 +21612,14 @@ function handleKeyboardNav(e) {
     // CART OPERATIONS - Only when not in input fields and on POS view
     // ═══════════════════════════════════════════════════════════════════
 
-    if (!isInputField && cart.length > 0) {
+    if (isOnPosView && !isInputField && cart.length > 0) {
         // + Add quantity to last item
         const increaseShortcut = shortcuts.cartIncrease || '+';
         if (matchesShortcut(increaseShortcut, e) || (increaseShortcut === '+' && e.key === '=')) {
             e.preventDefault();
             const lastItem = cart[cart.length - 1];
             if (lastItem) {
-                const product = db.products.find(p => sameStoredId(p.id, lastItem.id));
-                if (product && lastItem.qty < product.stock) {
-                    lastItem.qty++;
-                    renderCart();
-                    toast(`${lastItem.name}: ${lastItem.qty}`, 'success', true, "pos.result");
-                } else {
-                    toast('Đã đạt giới hạn tồn kho!', 'warning', true, "pos.da-dat-gioi-han-ton-kho");
-                }
+                modQty(lastItem.id, 1);
             }
             return;
         }
@@ -21280,16 +21630,7 @@ function handleKeyboardNav(e) {
             e.preventDefault();
             const lastItem = cart[cart.length - 1];
             if (lastItem) {
-                if (lastItem.qty > 1) {
-                    lastItem.qty--;
-                    renderCart();
-                    toast(`${lastItem.name}: ${lastItem.qty}`, 'info', true, "pos.handleKeyboardNav.result");
-                } else {
-                    // Remove item
-                    cart.pop();
-                    renderCart();
-                    toast(`Đã xoá ${lastItem.name}`, 'info', true, "pos.da-xoa");
-                }
+                modQty(lastItem.id, -1);
             }
             return;
         }
@@ -21298,9 +21639,9 @@ function handleKeyboardNav(e) {
         const deleteLastShortcut = shortcuts.cartDeleteLast || 'Delete';
         if (matchesShortcut(deleteLastShortcut, e) || (deleteLastShortcut === 'Delete' && e.key === 'Backspace')) {
             e.preventDefault();
-            const lastItem = cart.pop();
+            const lastItem = cart[cart.length - 1];
             if (lastItem) {
-                renderCart();
+                removeCartItem(lastItem.id);
                 toast(`Đã xoá ${lastItem.name}`, 'info', true, "pos.da-xoa");
             }
             return;
@@ -21310,37 +21651,6 @@ function handleKeyboardNav(e) {
     // ═══════════════════════════════════════════════════════════════════
     // NUMBER KEYS 1-9 - Quick add products (when not in input)
     // ═══════════════════════════════════════════════════════════════════
-
-    if (!isInputField && !e.ctrlKey && !e.altKey) {
-        const numMatch = e.key.match(/^[1-9]$/);
-        if (numMatch) {
-            const index = parseInt(e.key) - 1;
-            const grid = $('pos-grid');
-            if (grid) {
-                const cards = grid.querySelectorAll('.p-card');
-                if (cards[index]) {
-                    e.preventDefault();
-                    cards[index].click();
-                    // Visual feedback
-                    cards[index].classList.add('keyboard-clicked');
-                    setTimeout(() => cards[index].classList.remove('keyboard-clicked'), 200);
-                    return;
-                }
-            }
-        }
-
-        // 0 - Show all products (clear category filter)
-        if (e.key === '0') {
-            e.preventDefault();
-            const posCat = $('pos-cat');
-            if (posCat) {
-                posCat.value = '';
-                renderPos();
-                toast('Hiện tất cả sản phẩm', 'info', true, "pos.hien-tat-ca-san-pham");
-            }
-            return;
-        }
-    }
 
     // ═══════════════════════════════════════════════════════════════════
     // ARROW KEYS & ENTER - Product navigation
@@ -21430,11 +21740,7 @@ function applyPOSSelectionHighlight(grid, cards, index) {
 function showKeyboardShortcutsHelp() {
     // Toggle an active help modal; a closed instance is reused.
     const existingModal = document.getElementById('keyboard-help-modal');
-    if (existingModal) {
-        if (existingModal.classList.contains('active')) closeModal('keyboard-help-modal');
-        else existingModal.classList.add('active');
-        return;
-    }
+    if (existingModal?.classList.contains('active')) { closeModal('keyboard-help-modal'); return; }
 
     // Get current shortcuts (custom or default from settings)
     const shortcuts = db.settings?.shortcuts || {};
@@ -21442,8 +21748,8 @@ function showKeyboardShortcutsHelp() {
     // Helper to get current key for a shortcut
     const getKey = (id) => {
         // First check custom shortcuts, then fall back to default
-        if (shortcuts[id]) return shortcuts[id];
-        if (defaultShortcuts[id]) return defaultShortcuts[id].key;
+        if (shortcuts[id]) return escapeHtml(shortcuts[id]);
+        if (defaultShortcuts[id]) return escapeHtml(defaultShortcuts[id].key);
         return '';
     };
 
@@ -21506,7 +21812,7 @@ function showKeyboardShortcutsHelp() {
     `;
 
     // Create modal
-    const modal = document.createElement('div');
+    const modal = existingModal || document.createElement('div');
     modal.className = 'modal-overlay active';
     modal.id = 'keyboard-help-modal';
     modal.innerHTML = `
@@ -21538,7 +21844,8 @@ function showKeyboardShortcutsHelp() {
             }
         </style>
     `;
-    document.body.appendChild(modal);
+    if (!existingModal) document.body.appendChild(modal);
+    modal.classList.add('active');
 }
 
 // Update visual focus on product cards
@@ -21600,43 +21907,194 @@ function closeAllModals() {
 // globalBarcodeBuffer declared at top of file
 let globalBarcodeTimeout = null;
 const BARCODE_INPUT_TIMEOUT = 150; // ms - scanner types faster than humans (increased for better compatibility)
+const BARCODE_DISCARD_IDLE = 400;
 
-document.addEventListener('keypress', function (e) {
-    if (!isAuthenticated || isLoginModalActive()) return;
-
-    // Skip if typing in certain fields
-    const isModal = e.target.closest('.modal-overlay.active');
-    const isInputField = ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName);
-
-    // Only process if not in an active modal input (except pos-search)
-    if (isModal && isInputField && e.target.id !== 'pos-search') {
-        return;
-    }
-
-    // Clear previous timeout
+// One capture-phase owner arbitrates scanner input and delayed numeric shortcuts.
+let posBarcodeContext = null;
+let posBarcodeBlocked = false;
+let posBarcodeRecoveryTimer = null;
+let posBarcodeLastCharacterAt = null;
+let posBarcodeRecoveryDeadline = 0;
+let posBarcodeGeneration = 0;
+function resetPosBarcode() {
     if (globalBarcodeTimeout) clearTimeout(globalBarcodeTimeout);
-
-    // If Enter key, check if we have a barcode
-    if (e.key === 'Enter') {
-        if (globalBarcodeBuffer.length >= 4) {
-            e.preventDefault();
-            e.stopPropagation();
-            processGlobalBarcode(globalBarcodeBuffer.trim());
-        }
-        globalBarcodeBuffer = '';
+    if (posBarcodeRecoveryTimer) clearTimeout(posBarcodeRecoveryTimer);
+    globalBarcodeTimeout = null;
+    posBarcodeRecoveryTimer = null;
+    globalBarcodeBuffer = '';
+    posBarcodeContext = null;
+    posBarcodeBlocked = false;
+    posBarcodeLastCharacterAt = null;
+    posBarcodeRecoveryDeadline = 0;
+    posBarcodeGeneration++;
+}
+function schedulePosBarcodeRecovery(lastCharacterAt) {
+    if (posBarcodeRecoveryTimer) clearTimeout(posBarcodeRecoveryTimer);
+    posBarcodeLastCharacterAt = lastCharacterAt;
+    posBarcodeRecoveryDeadline = lastCharacterAt + BARCODE_DISCARD_IDLE;
+    const remaining = posBarcodeRecoveryDeadline - performance.now();
+    if (remaining <= 0) { resetPosBarcode(); return; }
+    const generation = posBarcodeGeneration, deadline = posBarcodeRecoveryDeadline;
+    posBarcodeRecoveryTimer = setTimeout(() => {
+        if (!posBarcodeBlocked || generation !== posBarcodeGeneration || deadline !== posBarcodeRecoveryDeadline) return;
+        if (performance.now() >= deadline) resetPosBarcode();
+        else schedulePosBarcodeRecovery(lastCharacterAt);
+    }, remaining);
+}
+function cancelPosBarcode() {
+    const active = posBarcodeBlocked || !!globalBarcodeBuffer;
+    const lastCharacterAt = posBarcodeLastCharacterAt;
+    resetPosBarcode();
+    if (active && lastCharacterAt !== null) {
+        posBarcodeBlocked = true;
+        schedulePosBarcodeRecovery(lastCharacterAt);
+    }
+}
+function isPosBarcodeContextCurrent(context) {
+    return context && isAuthenticated && !isLoginModalActive() && isViewActive('pos-view') &&
+        !getTopActiveModal() && !getActiveInvoicePreview() && context.tabId === activeTabId &&
+        sameStoredId(context.actorId, currUser?.id) && context.epoch === desktopSessionEpoch &&
+        context.focus === document.activeElement && context.category === $('pos-cat')?.value &&
+        context.search === $('pos-search')?.value && context.mode === (invoiceTabs.find(tab => tab.id === activeTabId)?.mode || '') &&
+        context.inlineReturn === isReturnExchangeMode && context.returnSide === activeReturnCart;
+}
+function discardPosBarcode() {
+    cancelPosBarcode();
+    toast('Đã bỏ chuỗi quét chưa hoàn tất. Ngừng nhập 400ms hoặc nhấn Enter/Esc để tiếp tục.', 'warning', true, 'system.loi');
+}
+function isPosSingleKeyShortcut(event) {
+    const shortcuts = db.settings?.shortcuts || {};
+    return Object.entries(defaultShortcuts).some(([action, definition]) => matchesShortcut(shortcuts[action] || definition.key, event)) ||
+        ((shortcuts.category || '`') === '`' && event.key === '~');
+}
+function runPosSingleKeyShortcut(event) {
+    // Reuse the existing handlers without dispatching through the scanner again.
+    handleGlobalShortcuts(event);
+    if (!event.defaultPrevented) handleInvoiceTabShortcut(event);
+    if (!event.defaultPrevented) handleKeyboardNav(event);
+}
+function getPosQuantityFingerprint() {
+    const tab = invoiceTabs.find(item => item.id === activeTabId);
+    return getSaleTabFingerprint({...tab, cart, cust,
+        discount: $('cart-discount')?.value || '0', discountType: $('discount-type')?.value || 'amount',
+        payment: {method:$('cart-pay-method')?.value, given:$('cart-customer-give')?.value,
+            usePoints:$('cart-use-points')?.checked, points:$('cart-points-input')?.value, note:window.orderNote || ''}});
+}
+function isPosQuantityShortcut(event) {
+    const shortcuts = db.settings?.shortcuts || {};
+    if (isReturnExchangeMode || !isRegularSaleTab(invoiceTabs.find(tab => tab.id === activeTabId))) return false;
+    const quantityActions = ['cartIncrease','cartDecrease'];
+    return quantityActions.some(action => matchesShortcut(shortcuts[action] || defaultShortcuts[action].key, event)) &&
+        !Object.entries(defaultShortcuts).some(([action, definition]) => !quantityActions.includes(action) &&
+            matchesShortcut(shortcuts[action] || definition.key, event));
+}
+function handlePosBarcodeKey(e) {
+    if (posBarcodeBlocked && performance.now() >= posBarcodeRecoveryDeadline) resetPosBarcode();
+    if (e.defaultPrevented) return;
+    const key = e.key;
+    const consume = () => { e.preventDefault(); e.stopImmediatePropagation?.(); };
+    const editing = e.target?.isContentEditable || e.target?.closest?.('[contenteditable]:not([contenteditable="false"])') ||
+        ['INPUT','TEXTAREA','SELECT'].includes(e.target?.tagName);
+    const composing = e.isComposing || e.keyCode === 229 || ['Dead','Process'].includes(key) || e.getModifierState?.('AltGraph');
+    const printable = key.length === 1 && !composing && !e.ctrlKey && !e.altKey && !e.metaKey;
+    const eligible = isAuthenticated && !isLoginModalActive() && isViewActive('pos-view') &&
+        !getActiveInvoicePreview() && !getTopActiveModal() && !editing && !composing &&
+        !e.ctrlKey && !e.altKey && !e.metaKey && !e.getModifierState?.('AltGraph');
+    const shortcuts = db.settings?.shortcuts || {};
+    const businessKey = ['pay','save','newTab','tabNew','tabClose','tabNext','tabPrev'].some(action =>
+        matchesShortcut(shortcuts[action] || defaultShortcuts[action].key, e)) || (e.ctrlKey && /^[1-9]$/.test(key));
+    if (!eligible && globalBarcodeBuffer) cancelPosBarcode();
+    if (posBarcodeBlocked) {
+        if (!isAuthenticated || isLoginModalActive()) { resetPosBarcode(); return; }
+        if (composing) { if (key === 'Escape') resetPosBarcode(); return; }
+        if (key === 'Escape') {
+            resetPosBarcode();
+            if (!getTopActiveModal() && !getActiveInvoicePreview()) consume();
+        } else if (key === 'Enter') { resetPosBarcode(); consume(); }
+        else if (printable) { schedulePosBarcodeRecovery(performance.now()); consume(); }
+        else if (businessKey && isViewActive('pos-view') && !getTopActiveModal() && !getActiveInvoicePreview()) consume();
         return;
     }
-
-    // Accumulate printable characters
-    if (e.key.length === 1) {
-        globalBarcodeBuffer += e.key;
+    if (!eligible) return;
+    if (key === 'Shift') return; // Keyboard-wedge scanners use Shift to produce uppercase characters.
+    if ((key === 'Enter' || key === 'Escape') && (globalBarcodeBuffer || posBarcodeBlocked)) {
+        const barcode = globalBarcodeBuffer;
+        const valid = key === 'Enter' && !posBarcodeBlocked && barcode.length >= 4 && isPosBarcodeContextCurrent(posBarcodeContext);
+        resetPosBarcode(); consume();
+        if (valid) processGlobalBarcode(barcode.trim());
+        else if (key === 'Enter' && barcode) toast('Chuỗi quét không hợp lệ. Vui lòng quét lại.', 'warning', true, 'system.loi');
+        return;
     }
-
-    // Reset buffer after timeout (human typing is slower)
+    if (globalBarcodeBuffer && ((businessKey && key.length !== 1) || e.repeat)) {
+        if (printable) posBarcodeLastCharacterAt = performance.now();
+        discardPosBarcode(); consume(); return;
+    }
+    if (key.length !== 1) { if (globalBarcodeBuffer) cancelPosBarcode(); return; }
+    if (e.repeat || (!globalBarcodeBuffer && key === ' ')) return;
+    if (globalBarcodeBuffer && !isPosBarcodeContextCurrent(posBarcodeContext)) {
+        posBarcodeLastCharacterAt = performance.now();
+        discardPosBarcode(); consume(); return;
+    }
+    if (!globalBarcodeBuffer) {
+        const card = /^[1-9]$/.test(key) ? $('pos-grid')?.querySelectorAll('.p-card')[Number(key) - 1] : null;
+        posBarcodeContext = {tabId:activeTabId,actorId:currUser?.id,epoch:desktopSessionEpoch,focus:document.activeElement,
+            category:$('pos-cat')?.value,search:$('pos-search')?.value,card,productId:card?.dataset.id,
+            mode:invoiceTabs.find(tab => tab.id === activeTabId)?.mode || '', inlineReturn:isReturnExchangeMode,
+            returnSide:activeReturnCart, quantityFingerprint:getPosQuantityFingerprint(), quantityEvents:[]};
+    }
+    const shortcutEvent = {key,code:e.code,keyCode:e.keyCode,target:e.target,shiftKey:e.shiftKey,
+        ctrlKey:e.ctrlKey,altKey:e.altKey,metaKey:e.metaKey,defaultPrevented:false,
+        preventDefault() { this.defaultPrevented = true; }, stopPropagation() {}};
+    if (!globalBarcodeBuffer) posBarcodeContext.shortcutEvent = shortcutEvent;
+    if (posBarcodeContext.quantityEvents) {
+        if (isPosQuantityShortcut(shortcutEvent)) posBarcodeContext.quantityEvents.push(shortcutEvent);
+        else posBarcodeContext.quantityEvents = null;
+    }
+    posBarcodeLastCharacterAt = performance.now();
+    globalBarcodeBuffer += key;
+    if (globalBarcodeTimeout) clearTimeout(globalBarcodeTimeout);
+    const context = posBarcodeContext;
     globalBarcodeTimeout = setTimeout(() => {
-        globalBarcodeBuffer = '';
+        // A cancelled timer cannot mutate a new route, session, or cart.
+        if (posBarcodeContext !== context) return;
+        const value = globalBarcodeBuffer;
+        if (!isPosBarcodeContextCurrent(context)) { discardPosBarcode(); return; }
+        if (context.quantityEvents) {
+            if (context.quantityFingerprint !== getPosQuantityFingerprint()) { discardPosBarcode(); return; }
+            resetPosBarcode();
+            const generation = posBarcodeGeneration;
+            let fingerprint = context.quantityFingerprint;
+            for (const event of context.quantityEvents) {
+                if (generation !== posBarcodeGeneration || !isPosBarcodeContextCurrent(context) || fingerprint !== getPosQuantityFingerprint()) break;
+                runPosSingleKeyShortcut(event);
+                fingerprint = getPosQuantityFingerprint();
+            }
+            return;
+        }
+        if (value.length !== 1) { discardPosBarcode(); return; }
+        if (isPosSingleKeyShortcut(context.shortcutEvent)) {
+            resetPosBarcode();
+            runPosSingleKeyShortcut(context.shortcutEvent);
+            return;
+        }
+        if (!/^\d$/.test(value)) { discardPosBarcode(); return; }
+        resetPosBarcode();
+        if (value === '0') {
+            if ($('pos-cat')) $('pos-cat').value = '';
+            renderPos(); toast('Hiện tất cả sản phẩm', 'info', true, 'pos.hien-tat-ca-san-pham');
+        } else if (context.card?.isConnected && sameStoredId(context.card.dataset.id, context.productId) &&
+            db.products.some(product => sameStoredId(product.id, context.productId))) {
+            addCartClick(context.productId);
+            context.card.classList.add('keyboard-clicked');
+            setTimeout(() => context.card.classList.remove('keyboard-clicked'), 200);
+        }
     }, BARCODE_INPUT_TIMEOUT);
-});
+    consume();
+}
+document.addEventListener('keydown', handlePosBarcodeKey, true);
+document.addEventListener('focusin', () => { if (globalBarcodeBuffer) cancelPosBarcode(); });
+document.addEventListener('pointerdown', () => { if (globalBarcodeBuffer) cancelPosBarcode(); }, true);
+window.addEventListener('blur', cancelPosBarcode);
 
 // Process barcode from global scanner
 function setPosScanStatus(message, type = 'info', dedupe = true, eventId) {
@@ -21671,6 +22129,7 @@ function handleMatchedPosBarcode(product, barcode) {
 }
 
 function processGlobalBarcode(barcode) {
+    if (!isAuthenticated || !isViewActive('pos-view') || getTopActiveModal() || getActiveInvoicePreview()) return;
     console.log('Scanner detected barcode:', barcode);
 
     // Search for product by code
@@ -21821,55 +22280,12 @@ function initCartResize() {
 
 // Update batch label count display
 function updateBatchLabelCount() {
-    const container = $('batch-label-items');
-    if (!container) return;
-
-    // Find all items - look for checkboxes in the container
-    const allCheckboxes = container.querySelectorAll('input[type="checkbox"]');
-    const checkedCheckboxes = container.querySelectorAll('input[type="checkbox"]:checked');
-
-    // Calculate total labels from all number inputs next to checked checkboxes
-    let totalLabels = 0;
-    checkedCheckboxes.forEach(checkbox => {
-        // Try to find the input[type="number"] in the same row/item
-        const parent = checkbox.closest('div') || checkbox.parentElement?.parentElement;
-        const qtyInput = parent?.querySelector('input[type="number"]');
-        if (qtyInput) {
-            totalLabels += parseInt(qtyInput.value) || 0;
-        }
-    });
-
-    // Also try to get total by looking at all number inputs directly
-    if (totalLabels === 0) {
-        const allInputs = container.querySelectorAll('input[type="number"]');
-        allInputs.forEach(input => {
-            // Check if the parent item is selected (has checked checkbox)
-            const parent = input.closest('div') || input.parentElement?.parentElement;
-            const checkbox = parent?.querySelector('input[type="checkbox"]');
-            if (checkbox?.checked) {
-                totalLabels += parseInt(input.value) || 0;
-            }
-        });
-    }
-
-    // Update count displays
-    const countEl = $('batch-label-count');
-    const totalEl = $('batch-label-total');
-
-    if (countEl) {
-        countEl.textContent = `${checkedCheckboxes.length}/${allCheckboxes.length} sản phẩm`;
-    }
-    if (totalEl) {
-        totalEl.textContent = `Tổng: ${totalLabels.toLocaleString('vi-VN')} tem`;
-        totalEl.style.color = totalLabels > 0 ? 'var(--primary)' : 'var(--text-muted)';
-    }
-
-    // Update select all checkbox
-    const selectAllCheckbox = $('batch-label-select-all');
-    if (selectAllCheckbox) {
-        selectAllCheckbox.checked = checkedCheckboxes.length === allCheckboxes.length && allCheckboxes.length > 0;
-        selectAllCheckbox.indeterminate = checkedCheckboxes.length > 0 && checkedCheckboxes.length < allCheckboxes.length;
-    }
+    const selected = batchLabelItems.filter(item => item.selected);
+    const total = selected.reduce((sum, item) => sum + normalizedLabelQty(item.labelQty), 0);
+    if ($('batch-label-total')) $('batch-label-total').textContent = `Tổng: ${total} tem`;
+    if ($('batch-label-count')) $('batch-label-count').textContent = `${selected.length}/${batchLabelItems.length} sản phẩm`;
+    const all = $('batch-label-select-all');
+    if (all) { all.checked = batchLabelItems.length > 0 && selected.length === batchLabelItems.length; all.indeterminate = selected.length > 0 && selected.length < batchLabelItems.length; }
 }
 
 // NOTE: toggleAllLabelItems and printSelectedLabels are defined earlier (line ~10917 and ~10928)

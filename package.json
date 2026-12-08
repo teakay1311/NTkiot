@@ -1,15 +1,17 @@
 {
   "name": "ntkiot",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Ứng dụng quản lý bán hàng offline trên máy tính",
   "license": "Apache-2.0",
   "main": "main.js",
   "scripts": {
     "doctor": "node scripts/doctor.js",
-    "test": "node --test tests/regression-fixes.test.js",
+    "test": "node --test tests/*.test.js",
     "start": "electron .",
     "prebuild": "node scripts/doctor.js",
     "build": "electron-builder",
+    "prebuild:mac": "node scripts/doctor.js",
+    "build:mac": "electron-builder --mac dmg --arm64",
     "prebuild:win": "node scripts/doctor.js",
     "build:win": "electron-builder --win nsis --x64",
     "prebuild:win:arm64": "node scripts/doctor.js",
@@ -22,16 +24,42 @@
   "build": {
     "appId": "com.ntkiot.pos",
     "productName": "NTKIOT",
+    "mac": {
+      "target": "dmg",
+      "icon": "icon.png",
+      "category": "public.app-category.business",
+      "identity": "-",
+      "hardenedRuntime": false,
+      "artifactName": "NTKIOT-${version}-${arch}.${ext}"
+    },
     "win": {
       "target": "nsis",
-      "icon": "build/icon.ico"
+      "icon": "build/icon.ico",
+      "artifactName": "NTKIOT-Setup-${version}-${arch}.${ext}"
     },
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "installerIcon": "build/icon.ico",
       "uninstallerIcon": "build/icon.ico"
-    }
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "script.js",
+      "data-model.js",
+      "data-authority.js",
+      "notifications.js",
+      "notification-events.js",
+      "responsive-tables.js",
+      "index.html",
+      "styles.css",
+      "build/icon.ico",
+      "icon.png",
+      "LICENSE",
+      "NOTICE",
+      "package.json"
+    ]
   },
   "dependencies": {
     "jsbarcode": "^3.11.5",

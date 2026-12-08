@@ -4,7 +4,7 @@ const source=fs.readFileSync(require.resolve('../script.js'),'utf8'),mainSource=
 const plain=x=>JSON.parse(JSON.stringify(x));
 function make(productionSource=source){
  const fields=new Map(),events=[],timers=[],logs=[],toasts=[],writes=[],storage=new Map();
- function element(id=''){let value='';return {id,get value(){return value},set value(v){value=String(v??'')},innerText:'',textContent:'',innerHTML:'',checked:false,disabled:false,hidden:false,max:'',style:{},dataset:{},classList:{add(){},remove(){},toggle(){},contains(){return false}},addEventListener(){},removeEventListener(){},setAttribute(){},getAttribute(){return null},removeAttribute(){},querySelector(){return null},querySelectorAll(){return[]},closest(){return null},focus(){},select(){},appendChild(){},remove(){},getBoundingClientRect(){return {width:100,height:100,left:0,top:0,right:100,bottom:100}},offsetWidth:100,clientWidth:100};}
+ function element(id=''){let value='';return {id,get value(){return value},set value(v){value=String(v??'')},innerText:'',textContent:'',innerHTML:'',checked:false,disabled:false,hidden:false,max:'',style:{},dataset:{},classList:{add(){},remove(){},toggle(){},contains(){return false}},addEventListener(){},removeEventListener(){},setAttribute(){},getAttribute(){return null},removeAttribute(){},querySelector(){return null},querySelectorAll(){return[]},closest(){return null},focus(){},select(){},appendChild(){},insertAdjacentHTML(){},remove(){},getBoundingClientRect(){return {width:100,height:100,left:0,top:0,right:100,bottom:100}},offsetWidth:100,clientWidth:100};}
  for(const m of html.matchAll(/\bid\s*=\s*["']([^"']+)["']/g))fields.set(m[1],element(m[1]));
  const document={getElementById:id=>fields.get(id)||null,querySelector:()=>null,querySelectorAll:()=>[],addEventListener:(...args)=>events.push(args),removeEventListener(){},createElement:()=>element(),createElementNS:()=>element(),body:element(),head:element(),documentElement:element()};
  const c={NTKIOTDataModel:require('../data-model'),document,console:{log:(...a)=>logs.push(a),warn:(...a)=>logs.push(a),error:(...a)=>logs.push(a)},
@@ -158,7 +158,7 @@ test('authority startup: browser-cache migration commits once and removes cache 
  for(const failed of [false,true]){
   const legacy=JSON.stringify(data),h=makeMain({legacyText:legacy,...(failed?{failRename:'/ram/data.json'}:{})});
   const result=await h.handlers.get('ntkiot:data-load-primary')(h.event);
-  assert.equal(result.ok,true);assert.equal(result.saveBlocked,failed);assert.ok(result.data.users.every(user=>!Object.hasOwn(user,'pass')));
+  assert.equal(result.ok,true);assert.equal(result.saveBlocked,failed);assert.equal(result.data,null);assert.equal(result.actor,null);
   assert.equal(h.legacy(),failed?legacy:null);
   if(failed)assert.equal(h.files.has('/ram/data.json'),false);
   else {assert.ok(require('../data-model').validPasswordHash(JSON.parse(h.files.get('/ram/data.json')).users[0].passwordHash));const writes=h.operations.length;await h.handlers.get('ntkiot:data-load-primary')(h.event);assert.equal(h.operations.length,writes);}
@@ -181,7 +181,7 @@ test('authority startup: failed maintenance restores previous in-memory codes an
  const data=plain(require('../data-model').defaults);data.settings.autoBackup=false;
  const text=JSON.stringify(data),h=makeMain({files:{'/ram/data.json':text},failRename:'/ram/data.json'});
  const result=await h.handlers.get('ntkiot:data-load-primary')(h.event);
- assert.equal(result.saveBlocked,true);assert.equal(result.data.users[0].code,undefined);assert.equal(h.files.get('/ram/data.json'),text);
+ assert.equal(result.saveBlocked,true);assert.equal(result.data,null);assert.equal(JSON.parse(h.files.get('/ram/data.json')).users[0].code,undefined);assert.equal(h.files.get('/ram/data.json'),text);
 });
 
 test('successful restore clears cached recovery block; failed restore preserves the blocked load state',async()=>{
@@ -555,10 +555,10 @@ test('T14: all three keyboard dropdowns preserve numeric and string IDs',()=>{
  }
 });
 test('T15: backup read errors propagate and never trigger cleanup',async()=>{
- const empty=makeMain();assert.equal((await empty.handlers.get('ntkiot:backup-list')(empty.event)).ok,true);
- const missing=makeMain({readdirError:'ENOENT'});assert.equal((await missing.handlers.get('ntkiot:backup-list')(missing.event)).ok,true);
+ const empty=makeMain();await empty.handlers.get('ntkiot:auth-login')(empty.event,{username:'admin',password:'123'});assert.equal((await empty.handlers.get('ntkiot:backup-list')(empty.event)).ok,true);
+ const missing=makeMain({readdirError:'ENOENT'});await missing.handlers.get('ntkiot:auth-login')(missing.event,{username:'admin',password:'123'});assert.equal((await missing.handlers.get('ntkiot:backup-list')(missing.event)).ok,true);
  for(const failure of [{failReaddir:true},{readdirError:'EIO'},{statErrorPath:'/ram/backups/backup_old.json'}]){
- const denied=makeMain({...failure,files:{'/ram/backups/backup_old.json':'{"retained":1}'}});assert.equal((await denied.handlers.get('ntkiot:backup-list')(denied.event)).ok,false);
+ const denied=makeMain({...failure,files:{'/ram/backups/backup_old.json':'{"retained":1}'}});await denied.handlers.get('ntkiot:auth-login')(denied.event,{username:'admin',password:'123'});assert.equal((await denied.handlers.get('ntkiot:backup-list')(denied.event)).ok,false);
  assert.equal((await denied.handlers.get('ntkiot:backup-cleanup')(denied.event)).ok,false);assert.equal(denied.operations.length,0);assert.equal(denied.files.get('/ram/backups/backup_old.json'),'{"retained":1}');
  const h=make();let cleanupCalls=0;h.c.ntkiot.data.listBackups=()=>denied.handlers.get('ntkiot:backup-list')(denied.event);
  h.c.ntkiot.data.cleanupBackups=async()=>{cleanupCalls++;return {ok:true}};
@@ -606,7 +606,7 @@ function customerFixFixture(id=0,seed=1){
  db.custs=[{id:1,name:'Khách lẻ',points:0,totalBuy:0,debt:0},{id:fixtureCustomerId,name:'Khách '+fixtureSeed,points:100,totalBuy:0,debt:0,customerType:'retail'}];
  cust=db.custs[1];cart=[{...db.products[0],qty:1}];saveCurrentTabState();`);
  h.fields.get('cart-cust').value='Khách '+seed;
- for(const field of ['edit-inv-cust','edit-inv-discount','edit-inv-note'])h.fields.set(field,{value:''});return h;
+ for(const field of ['edit-inv-cust','edit-inv-discount','edit-inv-given','edit-inv-note'])h.fields.set(field,{value:''});return h;
 }
 function customerFixBalance(h){return plain(h.run('({stock:db.products[0].stock,points:db.custs[1].points,totalBuy:db.custs[1].totalBuy,debt:db.custs[1].debt,invoices:db.invoices.length,returns:db.returns.length})'));}
 for(const seed of [1,2]){
@@ -691,7 +691,7 @@ for(const seed of [1,2]){
   test(`B02/R06-${seed}-${tag}: edit same customer, transfer, delete and undo apply effects once`,async()=>{
    const h=customerFixFixture(id,seed);await h.c.directCheckout();const invoiceId=h.run('db.invoices[0].id');
    h.run('editingInvoiceId=db.invoices[0].id;editingInvoiceItems=db.invoices[0].items.map(x=>({...x,qty:2,lineTotal:50000}));');
-   for(const [field,value]of Object.entries({'edit-inv-cust':String(id),'edit-inv-discount':'0','edit-inv-note':'sửa'}))h.fields.get(field).value=value;
+   for(const [field,value]of Object.entries({'edit-inv-cust':String(id),'edit-inv-discount':'0','edit-inv-given':'50000','edit-inv-note':'sửa'}))h.fields.get(field).value=value;
    await h.c.saveEditInvoice();assert.deepEqual(customerFixBalance(h),{stock:18,points:600,totalBuy:50000,debt:0,invoices:1,returns:0});
    h.run("db.custs.push({id:'other',name:'Khách khác',points:500,totalBuy:0,debt:0});editingInvoiceId=db.invoices[0].id;editingInvoiceItems=db.invoices[0].items.map(x=>({...x}));");h.fields.get('edit-inv-cust').value='other';await h.c.saveEditInvoice();
    assert.equal(h.run('db.custs[1].points'),100);assert.equal(h.run('db.custs[1].totalBuy'),0);assert.equal(h.run('db.custs[2].points'),1000);assert.equal(h.run('db.custs[2].totalBuy'),50000);
@@ -710,7 +710,7 @@ for(const seed of [1,2]){
     const h=customerFixFixture(id,seed);
     if(flow==='checkoutReturn')h.run("invoiceTabs.find(t=>t.id===activeTabId).mode='return'");
     if(flow==='checkoutReturnExchange')h.run('returnItems=cart.map(x=>({...x}));exchangeItems=[];isReturnExchangeMode=true;');
-    if(flow==='processQuickReturnExchange')h.run('qrReturnItems=cart.map(x=>({...x}));qrExchangeItems=[];cart=[];');
+    if(flow==='processQuickReturnExchange')h.run('qrCustomer={id:cust.id,name:cust.name};qrReturnItems=cart.map(x=>({...x}));qrExchangeItems=[];cart=[];');
     if(flow==='processQuickReturn')h.run('isQuickReturnMode=true;');
     await h.c[flow]();assert.equal(h.run('getReturnCustomerId(db.returns[0])'),id,flow);assert.equal(h.writes.length,1,flow);
    }
@@ -1904,12 +1904,12 @@ test('linked returns reconcile with invoices, stock and customer points after ea
         h.c.loaded = await call('data-load-primary');
         h.c.session = await call('auth-login', { username: 'admin', password: '123' });
         assert.deepEqual([h.c.loaded.source, h.c.loaded.saveBlocked, h.c.session.ok], ['primary', false, true]);
-        h.c.ntkiot.auth = {};
+        h.c.ntkiot.auth = { login: async () => h.c.session }; 
         h.c.ntkiot.data.save = async (text, options) => {
             h.lastSave = await call('data-save', { ...options, text });
             return h.lastSave;
         };
-        h.run('db = JSON.parse(JSON.stringify(loaded.data)); currUser = session.actor; acceptDesktopSession(session);');
+        h.run('db = JSON.parse(JSON.stringify(session.data)); currUser = session.actor; adoptDesktopPayload(JSON.parse(JSON.stringify(session)));');
         h.c.getAppDate = () => new Date(day);
         return h;
     };
@@ -1982,7 +1982,7 @@ test('legacy Reset residue unlocks writes only when all original storage can be 
    assert.equal(fs.existsSync(pending),false);
    const admin=await call('ntkiot:auth-login',{username:'admin',password:'123'});
    const result=await call('ntkiot:data-save',{requestId:'save-after-rollback',operation:'background-save',baseRevision:admin.revision,
-    sessionEpoch:admin.sessionEpoch,text:JSON.stringify(loaded.data)});
+    sessionEpoch:admin.sessionEpoch,text:JSON.stringify(admin.data)});
    assert.equal(result.committed,true,condition);
   }else assert.equal(fs.existsSync(pending),true);
  }
@@ -2011,11 +2011,11 @@ test('replaying a committed Reset after restart cannot discard newly recorded da
  const restarted=boot();
  const loaded=await restarted('ntkiot:data-load-primary');
  assert.equal(loaded.saveBlocked,false);
- assert.equal(loaded.data.invoices.length,0);
+ assert.equal(loaded.data,null);
  assert.equal(clearCalls,1);
  assert.equal(fs.existsSync(path.join(profile,'.ntkiot-reset.committed')),false);
  const current=await restarted('ntkiot:auth-login',{username:'admin',password:'123'});
- const next=plain(loaded.data);next.products[0].stock--;
+ const next=plain(current.data);assert.equal(next.invoices.length,0);next.products[0].stock--;
  const item=next.products[0],price=item.price,date=new Date().toISOString();
  next.invoices.unshift({id:'AFTER',date,custId:1,items:[{id:item.id,name:item.name,qty:1,price,lineTotal:price}],subtotal:price,discount:0,pointsUsed:0,pointsValue:0,total:price,given:price,change:0});
  next.stockHistory.unshift({id:'SALE-AFTER',date,type:'out',productId:item.id,productName:item.name,qty:1,price,total:price,source:'sale',note:'Bán hàng - HĐ AFTER',user:'Admin'});

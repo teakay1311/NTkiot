@@ -365,7 +365,7 @@ aside.collapsed .brand::after {
     right: 8px;
 }
 
-.brand span {
+.brand .brand-text {
     font-weight: 300;
     opacity: 0.7;
     margin-left: 4px;
@@ -3261,63 +3261,10 @@ tr:hover td {
     }
 }
 
-@media (max-width: 1200px) {
-    aside {
-        width: 240px;
-        min-width: 240px;
-    }
-
-    .pos-right {
-        width: 380px;
-        min-width: 320px;
-    }
-
-    .product-grid {
-        grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
-    }
-}
-
-@media (max-width: 992px) {
-    aside {
-        width: 70px;
-        min-width: 70px;
-    }
-
-    .brand {
-        justify-content: center;
-        padding: 0;
-        font-size: 16px;
-    }
-
-    .brand span {
-        display: none;
-    }
-
-    nav button {
-        justify-content: center;
-        padding: 14px;
-    }
-
-    nav button .nav-text {
-        display: none;
-    }
-
-    .user-panel {
-        padding: 12px;
-        text-align: center;
-    }
-
-    #user-display {
-        display: none;
-    }
-}
-
-/* === 31. ADDITIONAL RESPONSIVE FIXES FOR SMALL SCREENS === */
-
-/* Fix for 1366x768 laptop screens */
 @media (max-width: 1366px) {
     .pos-right {
         width: 340px;
+        min-width: 340px;
     }
 
     .pos-left {
@@ -3402,6 +3349,62 @@ tr:hover td {
         gap: 16px;
     }
 }
+
+@media (max-width: 1200px) {
+    aside {
+        width: 240px;
+        min-width: 240px;
+    }
+
+    .pos-right {
+        width: 380px;
+        min-width: 320px;
+    }
+
+    .product-grid {
+        grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    }
+}
+
+@media (max-width: 992px) {
+    aside {
+        width: 70px;
+        min-width: 70px;
+    }
+
+    .brand {
+        justify-content: center;
+        padding: 0;
+        font-size: 16px;
+    }
+
+    .brand .brand-text {
+        display: none;
+    }
+
+    nav button {
+        justify-content: center;
+        padding: 14px;
+    }
+
+    nav button .nav-text {
+        display: none;
+    }
+
+    .user-panel {
+        padding: 12px;
+        text-align: center;
+    }
+
+    #user-display {
+        display: none;
+    }
+}
+
+/* === 31. ADDITIONAL RESPONSIVE FIXES FOR SMALL SCREENS === */
+
+/* Fix for 1366x768 laptop screens */
+
 
 /* Prevent text wrapping for money/numbers */
 .cart-item {
@@ -4203,7 +4206,7 @@ table {
         justify-content: center;
     }
 
-    .brand span {
+    .brand .brand-text {
         display: none;
     }
 
@@ -6468,7 +6471,7 @@ button {
         font-size: 24px;
     }
 
-    .brand span {
+    .brand .brand-text {
         display: none;
     }
 
@@ -8123,3 +8126,9 @@ table[data-responsive-history] .stock-history-product { overflow: hidden; text-o
     font-size: 11px;
     line-height: 14px;
 }
+
+/* Audit H15/M8: theme aliases follow the root theme and preserve readable overlays. */
+[data-theme="dark"] { --bg: var(--bg-main); --bg-card: var(--bg-surface); --bg-hover: var(--bg-muted); --text: var(--text-primary); --border: var(--border-light); }
+[data-theme="dark"] .po-quick-add-header { color: #14532d; }
+[data-theme="dark"] #loading-overlay .loading-text { color: var(--text-primary); }
+.mb-3 { margin-bottom: 1rem; }

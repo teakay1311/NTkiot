@@ -4,7 +4,7 @@
         'hist-body': { kind: 'sales', columns: ['select','id','date','customer','staff','items','total','discount','payment','actions'], hide: ['customer','staff','payment'], widths: [40,140,104,140,128,104,160,160,104,192], row: '.hist-row' },
         'returns-body': { kind: 'returns', columns: ['select','id','date','customer','returnCount','exchangeCount','difference','staff','actions'], hide: ['customer','staff'], widths: [40,106,104,140,132,132,160,96,192], row: '.returns-row' },
         'mgmt-stock-history-body': { kind: 'stock', columns: ['select','date','type','product','quantity','price','total','note','user','actions'], hide: ['note','user'], widths: [40,108,100,140,100,160,160,140,110,116], row: 'tr' },
-        'inv-stock-history-body': { kind: 'stock', columns: ['select','date','type','product','quantity','price','total','note','user','actions'], hide: ['note','user'], widths: [40,108,100,140,100,160,160,140,110,116], row: 'tr' }
+        'inv-stock-history-body': { kind: 'stock', columns: ['date','type','product','quantity','price','total','note','user','actions'], hide: ['note','user'], widths: [108,100,140,100,160,160,140,110,116], row: 'tr' }
     };
     const records = new Map();
     const canvas = root.document?.createElement('canvas');

@@ -111,7 +111,7 @@ if (!process.argv.includes('--electron-child')) {
                 evidence.invalidWrites.push({ operation, result });
             }
             const owners = Object.keys(require('../data-authority').policies);
-            assert.equal(owners.length, 57);
+            assert.deepEqual(owners.slice().sort(), [...new Set([...fs.readFileSync(path.join(root,'script.js'),'utf8').matchAll(/beginDataMutation\('([^']+)'/g)].map(match=>match[1]))].sort());
             for (const role of ['guest', 'staff', 'manager', 'admin']) {
                 if (role === 'guest') await run('desktop.auth.logout()');
                 else await login(role);
